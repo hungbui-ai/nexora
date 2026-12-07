@@ -41,14 +41,14 @@ use std::process::ExitCode;
 
 use nexora_core::detection::{overlong_head_is_unparsed, MAX_LINE_BYTES};
 use nexora_core::exposure::{
-    build_report, limits_error, parse_proc_net_line, sanitise_comm, OwnerPair, SocketEntry,
-    SocketProtocol, MAX_FDS_EXAMINED, MAX_PROCESSES_SCANNED, MAX_PROC_NET_LINE_BYTES,
-    MAX_SOCKET_ENTRIES, MAX_SOCKET_TABLE_LINES,
+    build_report, build_summary, limits_error, parse_proc_net_line, render_summary, sanitise_comm,
+    OwnerPair, SocketEntry, SocketProtocol, MAX_FDS_EXAMINED, MAX_PROCESSES_SCANNED,
+    MAX_PROC_NET_LINE_BYTES, MAX_SOCKET_ENTRIES, MAX_SOCKET_TABLE_LINES, SUMMARY_DEFAULT_TOP,
 };
 use nexora_core::{BruteForceCounter, Error, ErrorKind, Result};
 
-const USAGE: &str =
-    "Usage: nexora-cli [--version|--help|detect-ssh-brute-force --log <path>|report-host-exposure]";
+const USAGE: &str = "Usage: nexora-cli [--version|--help|detect-ssh-brute-force --log \
+     <path>|report-host-exposure|report-host-exposure-summary [--top N]]";
 
 /// The commands this CLI understands. Binary-private: parsing is
 /// an internal detail, not a public contract.
@@ -58,6 +58,7 @@ enum Command {
     Help,
     DetectSshBruteForce { log_path: String },
     ReportHostExposure,
+    ReportHostExposureSummary { top: Option<String> },
 }
 
 fn main() -> ExitCode {
@@ -101,6 +102,7 @@ fn run(args: &[String]) -> std::result::Result<(), RunFailure> {
         }
         Command::DetectSshBruteForce { log_path } => detect(&log_path)?,
         Command::ReportHostExposure => report_host_exposure()?,
+        Command::ReportHostExposureSummary { top } => report_host_exposure_summary(top.as_deref())?,
     }
     Ok(())
 }
@@ -117,6 +119,14 @@ fn parse(args: &[String]) -> Result<Command> {
             })
         }
         [arg] if arg == "report-host-exposure" => Ok(Command::ReportHostExposure),
+        [arg] if arg == "report-host-exposure-summary" => {
+            Ok(Command::ReportHostExposureSummary { top: None })
+        }
+        [a, b, c] if a == "report-host-exposure-summary" && b == "--top" => {
+            Ok(Command::ReportHostExposureSummary {
+                top: Some(c.clone()),
+            })
+        }
         _ => Err(Error::usage("invalid arguments")),
     }
 }
@@ -318,10 +328,6 @@ fn build_host_exposure_report(source_root: &Path) -> Result<String> {
         let file =
             File::open(&path).map_err(|_| Error::internal("cannot read socket inventory"))?;
         let mut reader = BufReader::new(file);
-        // The first line of each file is a header line: always
-        // skipped, never parsed, never counted — not a data line
-        // and not an unparsed socket line, even if it is over-long
-        // (the reader already consumed its remainder).
         match read_line_capped(&mut reader, MAX_PROC_NET_LINE_BYTES)
             .map_err(|_| Error::internal("cannot read socket inventory"))?
         {
@@ -349,9 +355,6 @@ fn build_host_exposure_report(source_root: &Path) -> Result<String> {
                     }
                 }
                 ReadLine::Overlong { .. } => {
-                    // A line longer than MAX_PROC_NET_LINE_BYTES is
-                    // never an entry: it is counted as a data line
-                    // and as an unparsed socket line.
                     lines_read += 1;
                     if lines_read > MAX_SOCKET_TABLE_LINES {
                         return Err(limits_error());
@@ -369,6 +372,75 @@ fn build_host_exposure_report(source_root: &Path) -> Result<String> {
         lines_read,
         unparsed_lines,
     )
+}
+
+/// Streams the four socket tables and returns the kept entries
+/// (no owner scan, no line-count bookkeeping needed for summary).
+fn stream_socket_entries(source_root: &Path) -> Result<Vec<SocketEntry>> {
+    let mut entries: Vec<SocketEntry> = Vec::new();
+    for (file, protocol) in [
+        ("net/tcp", SocketProtocol::Tcp),
+        ("net/tcp6", SocketProtocol::Tcp6),
+        ("net/udp", SocketProtocol::Udp),
+        ("net/udp6", SocketProtocol::Udp6),
+    ] {
+        let path = source_root.join(file);
+        let file =
+            File::open(&path).map_err(|_| Error::internal("cannot read socket inventory"))?;
+        let mut reader = BufReader::new(file);
+        // Skip header line.
+        match read_line_capped(&mut reader, MAX_PROC_NET_LINE_BYTES)
+            .map_err(|_| Error::internal("cannot read socket inventory"))?
+        {
+            ReadLine::Eof => continue,
+            ReadLine::Line(_) | ReadLine::Overlong { .. } => {}
+        }
+        loop {
+            match read_line_capped(&mut reader, MAX_PROC_NET_LINE_BYTES)
+                .map_err(|_| Error::internal("cannot read socket inventory"))?
+            {
+                ReadLine::Eof => break,
+                ReadLine::Line(line) => {
+                    if let Some(entry) = parse_proc_net_line(protocol, &line) {
+                        entries.push(entry);
+                        if entries.len() > MAX_SOCKET_ENTRIES {
+                            return Err(limits_error());
+                        }
+                    }
+                }
+                ReadLine::Overlong { .. } => {}
+            }
+        }
+    }
+    Ok(entries)
+}
+
+/// Runs the TASK-008 host-exposure summary report: streams the four
+/// socket tables, builds the top-N summary through core, and writes
+/// it to stdout exactly once. Any error before the write leaves
+/// stdout empty. A stdout write failure is `Internal`, exit 1,
+/// with no message text.
+fn report_host_exposure_summary(top_flag: Option<&str>) -> std::result::Result<(), RunFailure> {
+    let top = match top_flag {
+        None => SUMMARY_DEFAULT_TOP,
+        Some(s) => {
+            let n: usize = s.parse().map_err(|_| Error::usage("invalid arguments"))?;
+            if n == 0 {
+                return Err(Error::usage("invalid arguments").into());
+            }
+            n
+        }
+    };
+    let entries = stream_socket_entries(&source_root())?;
+    let summary_lines = build_summary(&entries, top)?;
+    let report = render_summary(&summary_lines, top)?;
+    let stdout = std::io::stdout();
+    let mut handle = stdout.lock();
+    handle
+        .write_all(report.as_bytes())
+        .map_err(|_| RunFailure::StdoutWrite)?;
+    handle.flush().map_err(|_| RunFailure::StdoutWrite)?;
+    Ok(())
 }
 
 /// The resolved owners of the kept socket entries.

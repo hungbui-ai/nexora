@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 const EXPECTED_ERROR: &str = "error: invalid arguments\n\
-                               Usage: nexora-cli [--version|--help|detect-ssh-brute-force --log <path>|report-host-exposure]\n";
+                               Usage: nexora-cli [--version|--help|detect-ssh-brute-force --log <path>|report-host-exposure|report-host-exposure-summary [--top N]]\n";
 
 const EXPECTED_LIMITS_ERROR: &str = "error: socket inventory exceeds limits\n";
 
@@ -187,7 +187,7 @@ fn version_short_flag() {
 fn help_long_flag() {
     assert_output(
         &run(&["--help"]),
-        "Usage: nexora-cli [--version|--help|detect-ssh-brute-force --log <path>|report-host-exposure]\n",
+        "Usage: nexora-cli [--version|--help|detect-ssh-brute-force --log <path>|report-host-exposure|report-host-exposure-summary [--top N]]\n",
         "",
         0,
     );
@@ -197,7 +197,7 @@ fn help_long_flag() {
 fn help_short_flag() {
     assert_output(
         &run(&["-h"]),
-        "Usage: nexora-cli [--version|--help|detect-ssh-brute-force --log <path>|report-host-exposure]\n",
+        "Usage: nexora-cli [--version|--help|detect-ssh-brute-force --log <path>|report-host-exposure|report-host-exposure-summary [--top N]]\n",
         "",
         0,
     );
@@ -1066,5 +1066,136 @@ fn report_empty_temp_dir_run_leaves_it_empty() {
             .next()
             .is_none(),
         "the binary must not write anything"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// TASK-008: host-exposure summary report (`report-host-exposure-summary`).
+// ---------------------------------------------------------------------------
+
+/// Runs `report-host-exposure-summary` against the fixture root at
+/// `root`, with optional `--top` value.
+fn summary(root: &Path, top: Option<&str>) -> Output {
+    let args: Vec<String> = match top {
+        Some(t) => vec![
+            "report-host-exposure-summary".to_string(),
+            "--top".to_string(),
+            t.to_string(),
+        ],
+        None => vec!["report-host-exposure-summary".to_string()],
+    };
+    let args_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    run_with(&args_refs, Some(root), None)
+}
+
+#[test]
+fn summary_empty_fixture_exact_report() {
+    let root = fixture_root("proc-net-empty");
+    assert_output(
+        &summary(&root.0, None),
+        "host-exposure-summary: top 10\n(no sockets)\n",
+        "",
+        0,
+    );
+}
+
+#[test]
+fn summary_mixed_fixture_exact_report() {
+    let root = fixture_root("proc-net-mixed");
+    add_process(
+        &root.0,
+        100,
+        b"nginx\n",
+        &[(3, 100001), (4, 100002), (5, 100005)],
+    );
+    let output = summary(&root.0, None);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "exit code must be 0");
+    // Header.
+    assert!(
+        stdout.starts_with("host-exposure-summary: top 10\n"),
+        "unexpected header: {stdout}"
+    );
+    // Port 53 (count 2: udp 0.0.0.0:53 + udp6 ::53) is first with
+    // class `any` (0.0.0.0 is the most severe class).
+    assert!(
+        stdout.contains("53 2 any\n"),
+        "port 53 must appear with count 2 (any): {stdout}"
+    );
+    // Port 8080 (count 2: 127.0.0.1:8080 + ::1:8080) with class
+    // `loopback`.
+    assert!(
+        stdout.contains("8080 2 loopback\n"),
+        "port 8080 must appear with count 2 (loopback): {stdout}"
+    );
+    // No data for a port that is not in the fixture.
+    assert!(
+        !stdout.contains("9999 "),
+        "port 9999 must not appear: {stdout}"
+    );
+}
+
+#[test]
+fn summary_top_flag_truncates() {
+    let root = fixture_root("proc-net-mixed");
+    add_process(
+        &root.0,
+        100,
+        b"nginx\n",
+        &[(3, 100001), (4, 100002), (5, 100005)],
+    );
+    let output = summary(&root.0, Some("2"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.code() == Some(0), "exit code must be 0");
+    // Header shows top 2.
+    assert!(
+        stdout.starts_with("host-exposure-summary: top 2\n"),
+        "unexpected header: {stdout}"
+    );
+    // Count lines (excluding header and footer): must be at most 2.
+    let data_lines: Vec<&str> = stdout
+        .lines()
+        .filter(|l| !l.starts_with("host-exposure-summary") && !l.starts_with("(no sockets)"))
+        .collect();
+    assert!(
+        data_lines.len() <= 2,
+        "top 2 must yield at most 2 data lines, got {}: {stdout}",
+        data_lines.len()
+    );
+}
+
+#[test]
+fn summary_top_zero_is_usage_error() {
+    let root = fixture_root("proc-net-empty");
+    let output = summary(&root.0, Some("0"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "top 0 must exit 2");
+    assert!(
+        stderr.starts_with("error: "),
+        "stderr must contain an error, got: {stderr}"
+    );
+}
+
+#[test]
+fn summary_top_over_max_is_usage_error() {
+    let root = fixture_root("proc-net-empty");
+    let output = summary(&root.0, Some("101"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "top 101 must exit 2");
+    assert!(
+        stderr.starts_with("error: "),
+        "stderr must contain an error, got: {stderr}"
+    );
+}
+
+#[test]
+fn summary_missing_table_is_internal_error() {
+    let root = TempDir007::new("summary-missing-table");
+    let output = summary(&root.0, None);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "missing table must exit 1");
+    assert!(
+        stderr.contains("cannot read socket inventory"),
+        "unexpected stderr: {stderr}"
     );
 }

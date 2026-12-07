@@ -498,6 +498,208 @@ pub fn build_report(
     render_report(&aggregated)
 }
 
+/// The exposure class of a local address: how externally reachable
+/// a socket bound to this address is.
+///
+/// - `Any` — bound to `0.0.0.0` (IPv4) or `::` (IPv6): reachable on
+///   every interface, the highest-exposure class.
+/// - `Loopback` — bound to `127.0.0.0/8` or `::1`: reachable only
+///   on the local host.
+/// - `Private` — bound to an RFC 1918 address (`10.0.0.0/8`,
+///   `172.16.0.0/12`, `192.168.0.0/16`), a link-local address
+///   (`169.254.0.0/16`), or an IPv6 ULA / link-local range
+///   (`fc00::/7`, `fe80::/10`): reachable within the local
+///   network but not from the public internet.
+/// - `Public` — any other address: reachable from the public
+///   internet.
+///
+/// Classification is performed on the decoded `IpAddr` value; no
+/// DNS resolution or external service is used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExposureClass {
+    /// Bound to `0.0.0.0` or `::`: every interface.
+    Any,
+    /// Bound to a loopback address (`127.0.0.0/8`, `::1`).
+    Loopback,
+    /// Bound to a private or link-local range.
+    Private,
+    /// Bound to a public address.
+    Public,
+}
+
+impl ExposureClass {
+    /// The display name printed in the summary report.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExposureClass::Any => "any",
+            ExposureClass::Loopback => "loopback",
+            ExposureClass::Private => "private",
+            ExposureClass::Public => "public",
+        }
+    }
+}
+
+/// Classifies a local address into an [`ExposureClass`] based on
+/// static address-range membership. No network lookup is
+/// performed.
+pub fn exposure_class(local: &IpAddr) -> ExposureClass {
+    match local {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            if o == [0, 0, 0, 0] {
+                ExposureClass::Any
+            } else if o[0] == 127 {
+                // 127.0.0.0/8 — loopback
+                ExposureClass::Loopback
+            } else if o[0] == 10
+                || (o[0] == 172 && (16..=31).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 168)
+                || (o[0] == 169 && o[1] == 254)
+            {
+                // RFC 1918 + link-local
+                ExposureClass::Private
+            } else {
+                ExposureClass::Public
+            }
+        }
+        IpAddr::V6(v6) => {
+            let o = v6.octets();
+            if o == [0; 16] {
+                // ::
+                ExposureClass::Any
+            } else if o == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] {
+                // ::1
+                ExposureClass::Loopback
+            } else if (o[0] & 0xfe) == 0xfc {
+                // fc00::/7 — ULA
+                ExposureClass::Private
+            } else if o[0] == 0xfe && (o[1] & 0xc0) == 0x80 {
+                // fe80::/10 — link-local
+                ExposureClass::Private
+            } else {
+                ExposureClass::Public
+            }
+        }
+    }
+}
+
+/// One line in the summary report: a distinct local port with its
+/// socket count and exposure class.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SummaryLine {
+    /// The local port.
+    pub port: u16,
+    /// The number of kept socket entries bound to this port.
+    pub count: usize,
+    /// The exposure class of the socket bound to this port.
+    /// When multiple distinct addresses are bound to the same
+    /// port, the most severe class wins: `Any` > `Public` >
+    /// `Private` > `Loopback`.
+    pub class: ExposureClass,
+}
+
+/// The default top-N value for the summary report.
+pub const SUMMARY_DEFAULT_TOP: usize = 10;
+
+/// The maximum top-N value accepted by the summary report.
+pub const SUMMARY_MAX_TOP: usize = 100;
+
+/// Builds the summary report: groups the kept socket entries by
+/// local port (across all four tables), sorts by count
+/// descending then port ascending, and returns the top-N lines.
+///
+/// The `top` value must be `1..=SUMMARY_MAX_TOP`; a value of `0`
+/// or greater than `SUMMARY_MAX_TOP` returns a usage error. If
+/// `entries` exceeds `MAX_SOCKET_ENTRIES`, the limits error is
+/// returned.
+///
+/// When multiple distinct local addresses are bound to the same
+/// port, the entry with the most severe [`ExposureClass`]
+/// (`Any` > `Public` > `Private` > `Loopback`) determines the
+/// class for that port line.
+pub fn build_summary(entries: &[SocketEntry], top: usize) -> Result<Vec<SummaryLine>> {
+    if top == 0 || top > SUMMARY_MAX_TOP {
+        return Err(Error::usage("invalid arguments"));
+    }
+    if entries.len() > MAX_SOCKET_ENTRIES {
+        return Err(limits_error());
+    }
+    // Group by port: map port → (count, most-severe class).
+    // Severity order: Any(0) < Public(1) < Private(2) < Loopback(3).
+    const SEV: [u8; 4] = [0, 1, 2, 3];
+    fn sev(c: ExposureClass) -> u8 {
+        match c {
+            ExposureClass::Any => SEV[0],
+            ExposureClass::Public => SEV[1],
+            ExposureClass::Private => SEV[2],
+            ExposureClass::Loopback => SEV[3],
+        }
+    }
+    let mut by_port: BTreeMap<u16, (usize, u8)> = BTreeMap::new();
+    for entry in entries {
+        let s = sev(exposure_class(&entry.local));
+        let slot = by_port.entry(entry.port).or_insert((0, 3));
+        slot.0 += 1;
+        if s < slot.1 {
+            slot.1 = s;
+        }
+    }
+    let result: Vec<SummaryLine> = by_port
+        .into_iter()
+        .map(|(port, (count, s))| {
+            let class = match s {
+                0 => ExposureClass::Any,
+                1 => ExposureClass::Public,
+                2 => ExposureClass::Private,
+                _ => ExposureClass::Loopback,
+            };
+            SummaryLine { port, count, class }
+        })
+        .collect();
+    // Sort: count descending, then port ascending.
+    let mut sorted = result;
+    sorted.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.port.cmp(&b.port)));
+    sorted.truncate(top);
+    Ok(sorted)
+}
+
+/// Renders the summary report string for a top-N list.
+///
+/// ```text
+/// host-exposure-summary: top 10
+/// <port> <count> <class>
+/// ...
+/// ```
+///
+/// An empty top-N list renders as:
+/// ```text
+/// host-exposure-summary: top 10
+/// (no sockets)
+/// ```
+///
+/// Every line ends with `\n`, including the last. The rendered
+/// bytes are capped at [`MAX_REPORT_BYTES`].
+pub fn render_summary(lines: &[SummaryLine], top: usize) -> Result<String> {
+    let mut out = String::new();
+    out.push_str(&format!("host-exposure-summary: top {top}\n"));
+    if lines.is_empty() {
+        out.push_str("(no sockets)\n");
+    } else {
+        for line in lines {
+            out.push_str(&format!(
+                "{} {} {}\n",
+                line.port,
+                line.count,
+                line.class.as_str()
+            ));
+        }
+    }
+    if out.len() > MAX_REPORT_BYTES {
+        return Err(limits_error());
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1074,5 +1276,223 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::Internal);
         assert_eq!(err.message(), "socket inventory exceeds limits");
         assert_eq!(err.exit_code(), 1);
+    }
+
+    // ── exposure_class tests ─────────────────────────────────────
+
+    #[test]
+    fn exposure_class_v4_any() {
+        let ip: IpAddr = "0.0.0.0".parse().unwrap();
+        assert_eq!(exposure_class(&ip), ExposureClass::Any);
+    }
+
+    #[test]
+    fn exposure_class_v4_loopback() {
+        for addr in ["127.0.0.1", "127.255.0.1"] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert_eq!(exposure_class(&ip), ExposureClass::Loopback, "{addr}");
+        }
+    }
+
+    #[test]
+    fn exposure_class_v4_private_ranges() {
+        for addr in [
+            "10.0.0.1",
+            "10.255.255.255",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.0.1",
+            "192.168.255.255",
+            "169.254.1.1",
+        ] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert_eq!(exposure_class(&ip), ExposureClass::Private, "{addr}");
+        }
+        // 172.32.0.1 is outside 172.16.0.0/12 (which covers 172.16–172.31).
+        let ip: IpAddr = "172.32.0.1".parse().unwrap();
+        assert_eq!(exposure_class(&ip), ExposureClass::Public, "172.32.0.1");
+    }
+
+    #[test]
+    fn exposure_class_v4_public() {
+        for addr in ["8.8.8.8", "203.0.113.7", "1.1.1.1"] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert_eq!(exposure_class(&ip), ExposureClass::Public, "{addr}");
+        }
+    }
+
+    #[test]
+    fn exposure_class_v6_any() {
+        let ip: IpAddr = "::".parse().unwrap();
+        assert_eq!(exposure_class(&ip), ExposureClass::Any);
+    }
+
+    #[test]
+    fn exposure_class_v6_loopback() {
+        let ip: IpAddr = "::1".parse().unwrap();
+        assert_eq!(exposure_class(&ip), ExposureClass::Loopback);
+    }
+
+    #[test]
+    fn exposure_class_v6_private_ula() {
+        // fc00::/7 (ULA)
+        for addr in ["fd00::1", "fc00::1", "fdfc::ffff"] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert_eq!(exposure_class(&ip), ExposureClass::Private, "{addr}");
+        }
+    }
+
+    #[test]
+    fn exposure_class_v6_private_link_local() {
+        // fe80::/10
+        for addr in ["fe80::1", "febf:ffff::1"] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert_eq!(exposure_class(&ip), ExposureClass::Private, "{addr}");
+        }
+    }
+
+    #[test]
+    fn exposure_class_v6_public() {
+        for addr in ["2001:4860:4860::8888", "2606:4700:4700::1111"] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert_eq!(exposure_class(&ip), ExposureClass::Public, "{addr}");
+        }
+    }
+
+    // ── build_summary tests ───────────────────────────────────────
+
+    fn entry(port: u16, local: &str, protocol: SocketProtocol) -> SocketEntry {
+        SocketEntry {
+            protocol,
+            local: local.parse().unwrap(),
+            port,
+            inode: 1,
+        }
+    }
+
+    #[test]
+    fn summary_empty_entries() {
+        let lines = build_summary(&[], SUMMARY_DEFAULT_TOP).expect("must build");
+        assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn summary_single_port_single_entry() {
+        let entries = vec![entry(80, "0.0.0.0", SocketProtocol::Tcp)];
+        let lines = build_summary(&entries, SUMMARY_DEFAULT_TOP).expect("must build");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].port, 80);
+        assert_eq!(lines[0].count, 1);
+        assert_eq!(lines[0].class, ExposureClass::Any);
+    }
+
+    #[test]
+    fn summary_count_desc_port_asc() {
+        let entries = vec![
+            entry(80, "0.0.0.0", SocketProtocol::Tcp), // port 80, count 3
+            entry(80, "0.0.0.0", SocketProtocol::Tcp),
+            entry(80, "0.0.0.0", SocketProtocol::Udp),
+            entry(443, "0.0.0.0", SocketProtocol::Tcp), // port 443, count 2
+            entry(443, "0.0.0.0", SocketProtocol::Tcp),
+            entry(22, "0.0.0.0", SocketProtocol::Tcp), // port 22, count 1
+        ];
+        let lines = build_summary(&entries, SUMMARY_DEFAULT_TOP).expect("must build");
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].port, 80);
+        assert_eq!(lines[0].count, 3);
+        assert_eq!(lines[1].port, 443);
+        assert_eq!(lines[1].count, 2);
+        assert_eq!(lines[2].port, 22);
+        assert_eq!(lines[2].count, 1);
+    }
+
+    #[test]
+    fn summary_top_n_truncates() {
+        let entries: Vec<SocketEntry> = (1..=20)
+            .map(|i| entry(i, "0.0.0.0", SocketProtocol::Tcp))
+            .collect();
+        let lines = build_summary(&entries, 5).expect("must build");
+        assert_eq!(lines.len(), 5);
+        // All ports have count 1, so order by port ascending.
+        assert_eq!(lines[0].port, 1);
+        assert_eq!(lines[4].port, 5);
+    }
+
+    #[test]
+    fn summary_most_severe_class_wins() {
+        // Same port bound to loopback and public: Public wins.
+        let entries = vec![
+            entry(80, "127.0.0.1", SocketProtocol::Tcp),
+            entry(80, "0.0.0.0", SocketProtocol::Tcp),
+        ];
+        let lines = build_summary(&entries, SUMMARY_DEFAULT_TOP).expect("must build");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].class, ExposureClass::Any);
+    }
+
+    #[test]
+    fn summary_top_zero_is_usage_error() {
+        let err = build_summary(&[], 0).expect_err("must fail");
+        assert_eq!(err.kind(), ErrorKind::Usage);
+    }
+
+    #[test]
+    fn summary_top_over_max_is_usage_error() {
+        let err = build_summary(&[], SUMMARY_MAX_TOP + 1).expect_err("must fail");
+        assert_eq!(err.kind(), ErrorKind::Usage);
+    }
+
+    #[test]
+    fn summary_top_max_is_accepted() {
+        let entries = vec![entry(80, "0.0.0.0", SocketProtocol::Tcp)];
+        let lines = build_summary(&entries, SUMMARY_MAX_TOP).expect("must build");
+        assert_eq!(lines.len(), 1);
+    }
+
+    #[test]
+    fn summary_cap_plus_one_entries_is_limits_error() {
+        let entries: Vec<SocketEntry> = (0..MAX_SOCKET_ENTRIES + 1)
+            .map(|i| entry(i as u16, "0.0.0.0", SocketProtocol::Tcp))
+            .collect();
+        let err = build_summary(&entries, SUMMARY_DEFAULT_TOP).expect_err("must fail");
+        assert_eq!(err.kind(), ErrorKind::Internal);
+        assert_eq!(err.message(), "socket inventory exceeds limits");
+    }
+
+    // ── render_summary tests ──────────────────────────────────────
+
+    #[test]
+    fn render_summary_empty() {
+        let out = render_summary(&[], SUMMARY_DEFAULT_TOP).expect("must render");
+        assert_eq!(out, "host-exposure-summary: top 10\n(no sockets)\n");
+    }
+
+    #[test]
+    fn render_summary_lines() {
+        let lines = vec![
+            SummaryLine {
+                port: 80,
+                count: 3,
+                class: ExposureClass::Any,
+            },
+            SummaryLine {
+                port: 443,
+                count: 2,
+                class: ExposureClass::Public,
+            },
+            SummaryLine {
+                port: 22,
+                count: 1,
+                class: ExposureClass::Public,
+            },
+        ];
+        let out = render_summary(&lines, 3).expect("must render");
+        assert_eq!(
+            out,
+            "host-exposure-summary: top 3\n\
+             80 3 any\n\
+             443 2 public\n\
+             22 1 public\n"
+        );
     }
 }
