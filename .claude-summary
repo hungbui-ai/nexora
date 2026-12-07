@@ -1,0 +1,49 @@
+TASK-008 (Host Exposure Summary, Top-N Report) completed and merged.
+
+Core (nexora-core/src/exposure.rs):
+- ExposureClass enum (Any / Loopback / Private / Public) with static
+  address-range classification (RFC 1918, loopback, link-local, ULA,
+  any), std-only, no DNS or external lookup.
+- Severity order: Any > Public > Private > Loopback; when multiple
+  addresses share a port, the most severe class wins.
+- SummaryLine struct: port, count, class.
+- build_summary(entries, top): groups by port across all 4 tables,
+  sorts count DESC then port ASC, truncates to top-N. Usage error for
+  top==0 or top>100; limits error for entries>10,000.
+  SUMMARY_DEFAULT_TOP=10, SUMMARY_MAX_TOP=100.
+- render_summary(lines, top): exact output string; empty list renders
+  '(no sockets)'.
+- 20 new unit tests (exposure_class + build_summary + render_summary).
+
+CLI (nexora-cli/src/main.rs):
+- New subcommand: report-host-exposure-summary [--top N]
+- --top defaults to 10, accepts 1..=100; 0 or >100 exits 2.
+- Streams socket tables only (no owner scan needed — lighter than
+  TASK-007's full inventory).
+- USAGE string updated.
+
+lib.rs: re-export ExposureClass, SummaryLine, build_summary,
+render_summary, SUMMARY_DEFAULT_TOP, SUMMARY_MAX_TOP.
+binary.rs: 5 new integration tests (empty fixture, mixed fixture,
+top-N truncation, --top 0 usage error, --top 101 usage error,
+missing table).
+docs/spec-task-008.html: task spec.
+
+All 156 workspace tests pass. fmt + clippy clean. CI linux pass.
+Merged as PR #7.
+
+---
+
+TASK-007 (Host Exposure Inventory Report) completed and verified.
+
+Core (nexora-core/src/exposure.rs): Pure parsing/aggregation/rendering
+of /proc/net socket tables (tcp, tcp6, udp, udp6) with owner
+resolution via /proc/<pid>/fd. 7 caps enforced fail-fast (no
+truncation). 49 unit tests.
+
+CLI (nexora-cli/src/main.rs): Streams 4 socket tables, scans process
+tree for owners, calls build_report(). Debug-only test seam via
+NEXORA_TEST_PROC_ROOT.
+
+All 133 workspace tests pass. Binary runs successfully on live /proc
+producing 38 entries (9 known owners, 29 unknown).
