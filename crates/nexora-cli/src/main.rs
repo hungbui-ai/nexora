@@ -41,9 +41,9 @@ use std::process::ExitCode;
 
 use nexora_core::detection::{overlong_head_is_unparsed, MAX_LINE_BYTES};
 use nexora_core::exposure::{
-    build_report, parse_proc_net_line, sanitise_comm, OwnerPair, SocketEntry, SocketProtocol,
-    MAX_FDS_EXAMINED, MAX_PROCESSES_SCANNED, MAX_PROC_NET_LINE_BYTES, MAX_SOCKET_ENTRIES,
-    MAX_SOCKET_TABLE_LINES,
+    build_report, limits_error, parse_proc_net_line, sanitise_comm, OwnerPair, SocketEntry,
+    SocketProtocol, MAX_FDS_EXAMINED, MAX_PROCESSES_SCANNED, MAX_PROC_NET_LINE_BYTES,
+    MAX_SOCKET_ENTRIES, MAX_SOCKET_TABLE_LINES,
 };
 use nexora_core::{BruteForceCounter, Error, ErrorKind, Result};
 
@@ -249,13 +249,6 @@ fn decode(mut bytes: Vec<u8>) -> String {
         bytes.pop();
     }
     String::from_utf8_lossy(&bytes).into_owned()
-}
-
-/// The exact limits error (spec §Errors): exit 1, stderr
-/// `error: socket inventory exceeds limits`, stdout empty, no
-/// partial report.
-fn limits_error() -> Error {
-    Error::internal("socket inventory exceeds limits")
 }
 
 /// The source root the host-exposure report reads socket data

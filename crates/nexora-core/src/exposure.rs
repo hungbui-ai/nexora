@@ -67,7 +67,7 @@ pub const MAX_REPORT_BYTES: usize = 1_048_576;
 
 /// The limits error: a resource cap was exceeded. The message is
 /// the exact spec string (the CLI adds the `error: ` prefix).
-fn limits_error() -> Error {
+pub fn limits_error() -> Error {
     Error::internal("socket inventory exceeds limits")
 }
 
