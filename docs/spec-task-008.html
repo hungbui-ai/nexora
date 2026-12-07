@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spec — TASK-008: Host-Exposure Summary</title>
+<style>
+  :root { --ink:#111; --mute:#555; --accent:#0055aa; --bg:#f7f8fa; --line:#ddd; }
+  body { font-family: system-ui, -apple-system, sans-serif; color: var(--ink);
+         background: var(--bg); max-width: 760px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
+  h1 { font-size: 1.5rem; border-bottom: 2px solid var(--accent); padding-bottom: .4rem; }
+  h2 { font-size: 1.15rem; color: var(--accent); margin-top: 1.6rem; }
+  code, pre { background: #eee; border-radius: 4px; }
+  code { padding: 1px 4px; font-size: .92em; }
+  pre  { padding: .8rem 1rem; overflow-x: auto; font-size: .85rem; }
+  table { border-collapse: collapse; width: 100%; font-size: .9rem; }
+  th, td { border: 1px solid var(--line); padding: .4rem .6rem; text-align: left; }
+  th { background: #eef; }
+  ul { padding-left: 1.2rem; }
+  .box { border: 1px solid var(--line); border-left: 4px solid var(--accent);
+         background: #fff; padding: .8rem 1rem; margin: 1rem 0; border-radius: 4px; }
+</style>
+</head>
+<body>
+<h1>TASK-008 — Host-Exposure Summary (Top-N Report)</h1>
+<p><strong>Branch:</strong> <code>task/008-host-exposure-summary</code><br>
+<strong>Depends on:</strong> TASK-007 (merged <code>cc350e0</code>) · TASK-003 contracts<br>
+<strong>Status:</strong> Draft — chờ review trước khi code</p>
+
+<div class="box">
+<strong>One-liner:</strong> CLI mới <code>report-host-exposure-summary</code> — top-N cổng
+TCP-udp theo số lượng socket, kèm phân loại exposure (loopback / LAN / public),
+giúp operator đánh giá nhanh bề mặt tấn công mà không đọc full inventory.
+</div>
+
+<h2>Problem</h2>
+<p>
+TASK-007 trả về <em>full</em> inventory: 38 entries trên host hiện tại, có thể hàng
+nghìn entries trên server production. Operator muốn một câu trả lời nhanh:
+<b>"Cổng nào có nhiều socket nhất?"</b> và <b>"Càng nhiều càng risky: public vs LAN
+vs loopback?"</b> — không cần xem từng socket.
+</p>
+
+<h2>Goals</h2>
+<ul>
+  <li>CLI subcommand <code>report-host-exposure-summary</code> (không thay đổi subcommand cũ)</li>
+  <li>Đầu ra: top-N (default N=10) port theo số socket, mỗi dòng:
+      <pre>port  count  exposure-class
+443   1      public
+22    1      public
+80    2      public
+53    1      loopback</pre>
+  </ul>
+
+<h2>Non-goals (out of scope)</h2>
+<ul>
+  <li>Không thay đổi TASK-007 output (backwards-compat)</li>
+  <li>Không block/allow firewall, không sửa cấu hình</li>
+  <li>Không tính traffic, không DNS resolve, không UID/username</li>
+  <li>Không thêm external dependency</li>
+</ul>
+
+<h2>Constraints</h2>
+<table>
+  <tr><th>Item</th><th>Giới hạn</th></tr>
+  <tr><td>N (top-N)</td><td>Flag <code>--top N</code>, default 10, cap 100 (exceed → exit 1,
+      <code>error: summary top-N exceeds limits</code>)</td></tr>
+  <tr><td>Socket count</td><td>Re-use MAX_SOCKET_ENTRIES (10,000) từ TASK-007 —
+      cùng fail-fast string</td></tr>
+  <tr><td>Report size</td><td>Cùng MAX_REPORT_BYTES (1 MiB) từ TASK-007</td></tr>
+  <tr><td>Permissions</td><td>Unprivileged, read-only, stateless — không cần
+      <code>cap_net_admin</code>, không ghi file, không start daemon</td></tr>
+  <tr><td>Exposure class</td><td>Derive from local-address bytes:
+      <code>127.0.0.0/8</code> → loopback, <code>10.0.0.0/8 · 172.16/12 · 192.168/16</code>
+      → private, <code>::1</code> → loopback, <code>fe80::/10 · fc00::/7</code> → private,
+      còn lại → public. IPv6 ULA <code>fd00::/8</code> → private.
+      Không cần external lib — std-only.</td></tr>
+  <tr><td>Zero-external-deps</td><td>Vẫn giữ nguyên (Cargo.toml không đổi)</td></tr>
+</table>
+
+<h2>Acceptance Criteria</h2>
+<ol>
+  <li><code>cargo run -p nexora-cli -- report-host-exposure-summary</code> (default N=10)
+      exit 0, stdout = N dòng top port + header <code>host-exposure-summary: top 10</code></li>
+  <li><code>--top 0</code> → exit 2 (usage error), stderr <code>error: --top must be &gt; 0</code></li>
+  <li><code>--top 101</code> → exit 1, stderr
+      <code>error: summary top-N exceeds limits</code></li>
+  <li>Empty socket table (all 4 tables empty) → exit 0,
+      stdout <code>host-exposure-summary: top 10\n(no sockets)</code></li>
+  <li>Socket cap exceeded (≥10,001) → exit 1,
+      <code>error: socket inventory exceeds limits</code>, stdout empty</li>
+  <li>Từng entry: sort bằng <code>count DESC, port ASC</code>; đồng count → port ASC;
+      tie-break hoàn toàn deterministic (không hash order)</li>
+  <li>Tương tác: không output tới stdout khi exit 1 (không partial report)</li>
+</ol>
+
+<h2>Open Questions (Resolved 2026-12-07)</h2>
+<ul>
+  <li><em>Q1:</em> Gộp <code>tcp/udp</code> + <code>tcp6/udp6</code> (consistent với TASK-007, đơn giản, không phân tách → dễ phát triển, dễ sử dụng)</li>
+  <li><em>Q2:</em> <code>0.0.0.0</code> / <code>::</code> → <code>any</code> (an toàn: exposure cao nhất, không hide public, operator thấy rõ nhất)</li>
+  <li><em>Q3:</em> Default <code>N=10</code>, cap <code>100</code> (thang giữa: đủ tight cho CI, đủ rộng cho real use; dễ sử dụng hiệu quả nhất)</li>
+</ul>
+
+<h2>Implementation Plan</h2>
+<ol>
+  <li><b>PR-A:</b> <code>nexora-core/src/exposure.rs</code> — thêm
+      <code>build_summary(entries: &amp;[SocketEntry], top: usize) -&gt; Result&lt;String&gt;</code>,
+      pure function + unit tests (deterministic sort, cap check)</li>
+  <li><b>PR-B:</b> <code>nexora-cli/src/main.rs</code> — parse
+      <code>--top</code> flag, gọi <code>build_summary</code>, output; integration tests;
+      <code>README.md</code> update</li>
+</ol>
+
+<p class="box" style="border-left-color:#4caf50;">
+<strong>Status:</strong> Q1–Q3 resolved 2026-12-07. Spec sẵn sàng.
+Branch <code>task/008-host-exposure-summary</code> chưa tồn tại — chờ bạn lệnh
+để mở PR-A.
+</p>
+
+</body>
+</html>
