@@ -163,7 +163,7 @@ pub fn parse_proc_net_line(protocol: SocketProtocol, line: &str) -> Option<Socke
 /// The hex IP is 8 digits (IPv4, four little-endian quads) for
 /// `tcp` / `udp`, or 32 digits (IPv6, four little-endian 32-bit
 /// words) for `tcp6` / `udp6`. The hex port decodes as a `u16`.
-fn parse_local_address(protocol: SocketProtocol, field: &str) -> Option<(IpAddr, u16)> {
+pub(crate) fn parse_local_address(protocol: SocketProtocol, field: &str) -> Option<(IpAddr, u16)> {
     let (ip_hex, port_hex) = field.split_once(':')?;
     // Exactly one `:`: a second one means the field is malformed.
     if port_hex.contains(':') {
