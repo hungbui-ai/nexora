@@ -4,7 +4,7 @@
 //! No I/O: the caller (nexorad) supplies config, runs the loop, handles signals.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{Error, Result};
@@ -161,11 +161,15 @@ impl ConnectionEntry {
     /// Creates a ConnectionEntry from a SocketEntry and owner info.
     pub fn from_listen(entry: &SocketEntry, pid: Option<u32>, comm: Option<String>) -> Self {
         let exp_class = exposure_class(&entry.local);
+        let remote_addr: IpAddr = match entry.local {
+            IpAddr::V4(_) => "0.0.0.0".parse().unwrap(),
+            IpAddr::V6(_) => "::".parse().unwrap(),
+        };
         ConnectionEntry {
             protocol: entry.protocol,
             local_addr: entry.local,
             local_port: entry.port,
-            remote_addr: "0.0.0.0".parse().unwrap(),
+            remote_addr,
             remote_port: 0,
             state: "0A".to_string(), // LISTEN
             inode: entry.inode,
@@ -732,46 +736,12 @@ pub fn scan_connections(
     })
 }
 
-/// Parses local address field (same as exposure::parse_local_address but public for monitor).
-fn parse_local_address(protocol: SocketProtocol, field: &str) -> Option<(IpAddr, u16)> {
-    let (ip_hex, port_hex) = field.split_once(':')?;
-    if port_hex.contains(':') {
-        return None;
-    }
-    let port = parse_hex_u16(port_hex)?;
-    let local = match protocol {
-        SocketProtocol::Tcp | SocketProtocol::Udp => IpAddr::V4(parse_ipv4_hex(ip_hex)?),
-        SocketProtocol::Tcp6 | SocketProtocol::Udp6 => IpAddr::V6(parse_ipv6_hex(ip_hex)?),
-    };
-    Some((local, port))
-}
-
-fn parse_hex_u16(text: &str) -> Option<u16> {
-    if text.is_empty() || text.len() > 4 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    u16::from_str_radix(text, 16).ok()
-}
-
-fn parse_ipv4_hex(text: &str) -> Option<Ipv4Addr> {
-    if text.len() != 8 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let value = u32::from_str_radix(text, 16).ok()?;
-    Some(Ipv4Addr::from(value.to_le_bytes()))
-}
-
-fn parse_ipv6_hex(text: &str) -> Option<Ipv6Addr> {
-    if text.len() != 32 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut bytes = [0u8; 16];
-    for (i, group) in text.as_bytes().chunks(8).enumerate() {
-        let word_text = std::str::from_utf8(group).ok()?;
-        let word = u32::from_str_radix(word_text, 16).ok()?;
-        bytes[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
-    }
-    Some(Ipv6Addr::from(bytes))
+/// Parses local address field (reuses exposure::parse_local_address).
+fn parse_local_address(
+    protocol: SocketProtocol,
+    field: &str,
+) -> Option<(IpAddr, u16)> {
+    crate::exposure::parse_local_address(protocol, field)
 }
 
 fn parse_u64_decimal(text: &str) -> Option<u64> {
@@ -870,6 +840,9 @@ pub struct OwnerResolution {
 ///
 /// This is the single source of truth for owner resolution, used by both
 /// `nexora-cli` (TASK-007/008) and `nexorad` (TASK-009).
+///
+/// **Prune:** Callers should prune `prev_udp_state` inodes that no longer
+/// appear in the scan to prevent unbounded growth in long-running daemons.
 pub fn scan_owners(
     source_root: &std::path::Path,
     entries: &[SocketEntry],
