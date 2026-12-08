@@ -332,8 +332,14 @@ impl PolicyEngine {
 
     /// Loads rules from a YAML file.
     pub fn from_file(path: &str) -> Result<Self> {
-        let content =
-            std::fs::read_to_string(path).map_err(|_| Error::internal("cannot read rules file"))?;
+        let content = std::fs::read_to_string(path).map_err(|e| {
+            match e.kind() {
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied => {
+                    Error::usage("cannot read rules file")
+                }
+                _ => Error::internal("cannot read rules file"),
+            }
+        })?;
         let rules: Vec<PolicyRule> =
             serde_yaml::from_str(&content).map_err(|_| Error::usage("invalid rules format"))?;
         Self::new(rules)
