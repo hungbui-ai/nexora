@@ -9,9 +9,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{Error, Result};
 use crate::exposure::{
-    exposure_class, sanitise_comm, ExposureClass, OwnerPair, SocketEntry, SocketProtocol,
-    MAX_FDS_EXAMINED, MAX_PROCESSES_SCANNED, MAX_PROC_NET_LINE_BYTES, MAX_SOCKET_ENTRIES,
-    MAX_SOCKET_TABLE_LINES,
+    exposure_class, parse_local_address, sanitise_comm, ExposureClass, OwnerPair, SocketEntry,
+    SocketProtocol, MAX_FDS_EXAMINED, MAX_PROCESSES_SCANNED, MAX_PROC_NET_LINE_BYTES,
+    MAX_SOCKET_ENTRIES, MAX_SOCKET_TABLE_LINES,
 };
 use serde::{Deserialize, Serialize};
 
@@ -734,14 +734,6 @@ pub fn scan_connections(
         lines_read,
         unparsed_lines,
     })
-}
-
-/// Parses local address field (reuses exposure::parse_local_address).
-fn parse_local_address(
-    protocol: SocketProtocol,
-    field: &str,
-) -> Option<(IpAddr, u16)> {
-    crate::exposure::parse_local_address(protocol, field)
 }
 
 fn parse_u64_decimal(text: &str) -> Option<u64> {
