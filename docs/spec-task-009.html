@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spec — TASK-009: Continuous Monitoring Daemon + Outbound Exposure + Policy Alerts</title>
+<style>
+  :root { --ink:#111; --mute:#555; --accent:#0055aa; --bg:#f7f8fa; --line:#ddd; }
+  body { font-family: system-ui, -apple-system, sans-serif; color: var(--ink);
+         background: var(--bg); max-width: 760px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
+  h1 { font-size: 1.5rem; border-bottom: 2px solid var(--accent); padding-bottom: .4rem; }
+  h2 { font-size: 1.15rem; color: var(--accent); margin-top: 1.6rem; }
+  code, pre { background: #eee; border-radius: 4px; }
+  code { padding: 1px 4px; font-size: .92em; }
+  pre  { padding: .8rem 1rem; overflow-x: auto; font-size: .85rem; }
+  table { border-collapse: collapse; width: 100%; font-size: .9rem; }
+  th, td { border: 1px solid var(--line); padding: .4rem .6rem; text-align: left; }
+  th { background: #eef; }
+  ul { padding-left: 1.2rem; }
+  .box { border: 1px solid var(--line); border-left: 4px solid var(--accent);
+         background: #fff; padding: .8rem 1rem; margin: 1rem 0; border-radius: 4px; }
+  .warn { border-left-color: #ff9800; }
+  .done { border-left-color: #4caf50; }
+</style>
+</head>
+<body>
+<h1>TASK-009 — Continuous Monitoring Daemon + Outbound Exposure + Policy Alerts</h1>
+<p><strong>Branch:</strong> <code>task/009-continuous-monitoring</code><br>
+<strong>Depends on:</strong> TASK-007, TASK-008 (merged) · TASK-003 contracts<br>
+<strong>Status:</strong> Draft — chờ review trước khi code</p>
+
+<div class="box">
+<strong>One-liner:</strong> <code>nexorad</code> chạy daemon nhẹ, quét định kỳ (host-exposure + outbound connections),
+đánh giá policy rules, xuất JSONL events cho SIEM/SOAR. Zero external deps, std-only, eBPF-free.
+</div>
+
+<h2>Problem</h2>
+<p>
+TASK-007/008 cho <em>snapshot</em> lúc chạy. Production cần:
+</p>
+<ul>
+  <li>Continuous visibility: socket thay đổi (mở/đóng), process spawn/die, connection ESTABLISHED mới</li>
+  <li>Outbound exposure: remote IP:port, direction, duration, bytes — phát hiện C2, lateral movement, exfil</li>
+  <li>Policy-as-code: operator định nghĩa rule (YAML/JSON), daemon eval và emit alert có cấu trúc</li>
+  <li>Structured output: JSONL cho SIEM (Elastic, Splunk, Loki), không parse log text</li>
+</ul>
+
+<h2>Goals</h2>
+<ol>
+  <li><code>nexorad</code> daemon: <code>nexora-daemon --config /etc/nexora/config.yaml</code></li>
+  <li>Quét định kỳ (configurable interval, default 30s):
+    <ul>
+      <li>Host-exposure inventory (reuse TASK-007 logic)</li>
+      <li>Outbound connections: <code>/proc/net/tcp*</code> state <code>01</code> (ESTABLISHED), <code>/proc/net/udp*</code> active flows (heuristic: recent tx/rx)</li>
+    </ul>
+  </li>
+  <li>Policy engine: rules file <code>--rules /etc/nexora/rules.yaml</code>, mỗi rule match socket/connection → emit alert</li>
+  <li>Output: JSONL lines stdout (hoặc file path), schema ổn định, có <code>timestamp</code>, <code>event_type</code>, <code>severity</code>, <code>context</code></li>
+  <li>Graceful shutdown: SIGTERM → flush, exit 0</li>
+</ol>
+
+<h2>Non-goals</h2>
+<ul>
+  <li>Không eBPF, không kernel module, không <code>cap_net_admin</code>, không raw socket</li>
+  <li>Không packet capture, không DPI, không TLS inspection</li>
+  <li>Không remediation (block/kill) — read-only, alert only</li>
+  <li>Không external dependency ngoài serde_yaml (Cargo.toml thêm 1 dep)</li>
+  <li>Không persistent state DB — in-memory window (configurable, default 5m)</li>
+</ul>
+
+<h2>Constraints</h2>
+<table>
+  <tr><th>Item</th><th>Giới hạn</th></tr>
+  <tr><td>Interval</td><td>Config 10s–3600s, default 30s. Quét serial, không parallel (giữ đơn giản)</td></tr>
+  <tr><td>Outbound heuristic</td><td>TCP ESTABLISHED (st=01). UDP: recent tx_queue/rx_queue ≠ 0 trong 2 scans liên tiếp → "active"</td></tr>
+  <tr><td>Remote IP</td><td>Parse từ <code>rem_address</code> field. IPv4/IPv6 decode same as TASK-007</td></tr>
+  <tr><td>Process owner</td><td>Reuse TASK-007 <code>scan_owners</code> (PID, comm, inode mapping)</td></tr>
+  <tr><td>Memory cap</td><td>In-memory window max 10,000 connections, auto-evict oldest (LRU)</td></tr>
+  <tr><td>Output size</td><td>Per-scan JSONL ≤ 1 MiB (reuse MAX_REPORT_BYTES), drop oldest events nếu vượt</td></tr>
+  <tr><td>Config format</td><td>YAML (serde_yaml — first external dep)</td></tr>
+  <tr><td>Rules format</td><td>YAML, DSL đơn giản (see §Rules DSL)</td></tr>
+  <tr><td>Zero-trust</td><td>Daemon unprivileged, read <code>/proc</code> only, no network bind</td></tr>
+</table>
+
+<h2>Rules DSL</h2>
+<pre>rules:
+  - id: "public-ssh"
+    description: "SSH listening on public interface"
+    match:
+      type: "listen"
+      protocol: ["tcp", "tcp6"]
+      local_port: 22
+      exposure_class: "public"
+    severity: "high"
+    tags: ["exposure", "ssh"]
+
+  - id: "c2-beacon"
+    description: "Repeated outbound to same rare destination"
+    match:
+      type: "outbound"
+      protocol: ["tcp"]
+      remote_port: [443, 80, 8080, 8443]
+      min_connections: 5
+      window_seconds: 300
+      unique_destinations: 1
+    severity: "critical"
+    tags: ["c2", "beacon"]
+
+  - id: "unusual-process-port"
+    description: "Unknown process listening on high port"
+    match:
+      type: "listen"
+      local_port_range: [1024, 65535]
+      owner: "unknown"
+    severity: "medium"
+    tags: ["anomaly", "unknown-process"]
+</pre>
+
+<h2>Output JSONL Schema</h2>
+<pre>{
+  "timestamp": "2026-12-08T10:30:45.123Z",
+  "event_type": "policy_match",
+  "rule_id": "public-ssh",
+  "severity": "high",
+  "context": {
+    "protocol": "tcp",
+    "local_addr": "0.0.0.0",
+    "local_port": 22,
+    "remote_addr": "0.0.0.0",
+    "remote_port": 0,
+    "pid": 1234,
+    "comm": "sshd",
+    "inode": 456789,
+    "exposure_class": "public"
+  }
+}
+</pre>
+
+<h2>Acceptance Criteria</h2>
+<ol>
+  <li><code>cargo run -p nexorad -- --config config.yaml</code> chạy foreground, log JSONL mỗi interval</li>
+  <li>SIGTERM → flush pending events, exit 0 trong &lt; 2s</li>
+  <li>Config invalid (YAML parse error, missing field) → exit 2, stderr <code>error: invalid config</code></li>
+  <li>Rules file missing/invalid → exit 2, stderr <code>error: invalid rules</code></li>
+  <li>Interval &lt; 10s hoặc &gt; 3600s → exit 2, <code>error: interval out of range</code></li>
+  <li>Outbound ESTABLISHED TCP parsed đúng (remote IP:port, owner PID/comm)</li>
+  <li>UDP active heuristic: tx/rx queue thay đổi giữa 2 scans → emit connection event</li>
+  <li>Policy match emit JSONL đúng schema, severity mapping đúng</li>
+  <li>Memory cap 10k connections: scan thứ 10,001 evict oldest, không OOM</li>
+  <li>Output cap 1 MiB/scan: truncate oldest events, log warning</li>
+  <li>Integration test: fixture /proc tree + rules → assert exact JSONL sequence</li>
+</ol>
+
+<h2>Open Questions (Resolved 2026-12-08)</h2>
+<ul>
+  <li><em>Q1:</em> <strong>serde_yaml</strong> là external dep đầu tiên. <strong>Accepted</strong> — industry standard, <code>Cargo.lock</strong> pin version.</li>
+  <li><em>Q2:</em> Daemon config: file path flag <code>--config</code> required, env var <code>NEXORA_CONFIG</code> optional override. <strong>Accepted</strong>.</li>
+  <li><em>Q3:</em> Output destination: stdout default, <code>--output</code> file path append, rotation external (logrotate). <strong>Accepted</strong>.</li>
+  <li><em>Q4:</em> State persistence across restart? <strong>Không</strong> — in-memory window only, restart = fresh. <strong>Accepted</strong>.</li>
+  <li><em>Q5:</em> UDP "active" heuristic đủ tốt? <strong>MVP dùng tx/rx queue delta</strong>, v2 có thể thêm netlink/conntrack. <strong>Accepted</strong>.</li>
+</ul>
+
+<h2>Implementation Plan</h2>
+<ol>
+  <li><b>PR-A:</b> <code>nexora-core</code> — extract reusable scanner: <code>scan_listen()</code>, <code>scan_outbound()</code>, <code>ConnectionEntry</code>, <code>PolicyRule</code>, <code>PolicyEngine</code>, unit tests</li>
+  <li><b>PR-B:</b> <code>nexora-core</code> — <code>serde_yaml</code> dep, config structs, rules DSL parser, JSONL serializer</li>
+  <li><b>PR-C:</b> <code>nexorad</code> — daemon loop, signal handling, config/rules loading, periodic scan + eval + emit</li>
+  <li><b>PR-D:</b> Integration tests (fixture /proc tree + rules → assert JSONL), <code>README.md</code> update, CI</li>
+</ol>
+
+<p class="box warn">
+<strong>Breaking change:</strong> Thêm <code>serde_yaml</code> vào <code>nexora-core/Cargo.toml</code> — first external dependency.
+Workspace policy cho phép nếu justified (Q1). Confirmed 2026-12-08.
+</p>
+
+<p class="box done">
+<strong>Ready to proceed</strong> — Q1–Q5 resolved. Branch <code>task/009-continuous-monitoring</code> chờ lệnh mở PR-A.
+</p>
+
+</body>
+</html>

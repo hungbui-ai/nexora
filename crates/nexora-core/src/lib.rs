@@ -2,8 +2,9 @@
 //!
 //! This crate exposes the workspace version, an identifier string,
 //! the shared error/result contracts (TASK-003), the SSH
-//! brute-force detection parser (TASK-005), and the host exposure
-//! inventory parser and aggregator (TASK-007).
+//! brute-force detection parser (TASK-005), the host exposure
+//! inventory parser and aggregator (TASK-007), and the continuous
+//! monitoring daemon core (TASK-009).
 //!
 //! The contract surface is re-exported at the crate root:
 //! [`Error`], [`ErrorKind`], and [`Result`], plus [`VERSION`] and
@@ -15,11 +16,14 @@
 //! [`SocketProtocol`], [`SocketEntry`], [`OwnerPair`],
 //! [`ReportOwner`], [`ReportLine`], [`AggregatedReport`],
 //! [`parse_proc_net_line`], [`sanitise_comm`], [`aggregate`], and
-//! [`render_report`].
+//! [`render_report`]. The monitor surface is re-exported from
+//! [`monitor`]: [`DaemonConfig`], [`PolicyRule`], [`PolicyEngine`],
+//! [`ConnectionEntry`], [`ScanResult`], [`JsonlEvent`].
 
 pub mod detection;
 pub mod error;
 pub mod exposure;
+pub mod monitor;
 
 pub use detection::{
     count_failed_passwords, BruteForceCounter, SshBruteForceFinding, SSH_BRUTE_FORCE_THRESHOLD,
@@ -31,6 +35,9 @@ pub use exposure::{
     ReportOwner, SocketEntry, SocketProtocol, SummaryLine, MAX_FDS_EXAMINED, MAX_PROCESSES_SCANNED,
     MAX_PROC_NET_LINE_BYTES, MAX_REPORT_BYTES, MAX_REPORT_LINES, MAX_SOCKET_ENTRIES,
     MAX_SOCKET_TABLE_LINES, SUMMARY_DEFAULT_TOP, SUMMARY_MAX_TOP,
+};
+pub use monitor::{
+    ConnectionEntry, DaemonConfig, JsonlEvent, PolicyEngine, PolicyRule, ScanResult,
 };
 
 /// The version of the Nexora workspace.
