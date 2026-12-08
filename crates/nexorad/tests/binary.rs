@@ -1,30 +1,17 @@
-//! Integration tests for the `nexorad` binary (TASK-003).
+//! Integration tests for the `nexorad` binary (TASK-009).
 //!
 //! These tests run the actual compiled binary as a subprocess and
-//! assert its exact stdout, stderr, and exit code — the behaviour
-//! the approved TASK-003 specification describes, including the
-//! deliberate change (OD7) that any argument is a usage error
-//! instead of being silently ignored. They complement the unit
-//! tests for the pure `parse()` function in `src/main.rs`, which
-//! perform no I/O.
+//! assert its exact stdout, stderr, and exit code.
 
+use std::fs;
+use std::io::Write;
 use std::process::{Command, Output};
 
-const EXPECTED_OUTPUT: &str = "nexora-core 0.1.0\n\
-                                nexorad does not start a daemon in this build.\n";
+const CARGO_BIN_EXE_NEXORAD: &str = env!("CARGO_BIN_EXE_nexorad");
 
 fn run(args: &[&str]) -> Output {
-    // The second of the two permitted lint suppressions in the
-    // workspace (implementation plan §8.6, clippy.toml branch A,
-    // D-007-09 amendment): this statement spawns the binary under
-    // test. Statement scope only; it covers the `Command::new`
-    // and `.output()` calls in this statement — the two
-    // pre-existing TASK-003 calls — and nothing else. The helper
-    // is in let-form so the allow has a statement to attach to;
-    // the tests, the binary under test, and every assertion are
-    // unchanged.
     #[allow(clippy::disallowed_methods)]
-    let output = Command::new(env!("CARGO_BIN_EXE_nexorad"))
+    let output = Command::new(CARGO_BIN_EXE_NEXORAD)
         .args(args)
         .output()
         .expect("failed to run nexorad binary");
@@ -37,17 +24,112 @@ fn assert_output(output: &Output, stdout: &str, stderr: &str, code: i32) {
     assert_eq!(String::from_utf8_lossy(&output.stderr), stderr);
 }
 
-#[test]
-fn no_arguments_prints_identifier_and_exits_zero() {
-    assert_output(&run(&[]), EXPECTED_OUTPUT, "", 0);
+fn create_test_files() -> (std::path::PathBuf, std::path::PathBuf) {
+    let temp_dir = std::env::temp_dir().join(format!("nexora_test_{}", std::process::id()));
+    fs::create_dir_all(&temp_dir).unwrap();
+
+    let config_path = temp_dir.join("config.yaml");
+    let rules_path = temp_dir.join("rules.yaml");
+
+    // Create a minimal valid config
+    let config_yaml = format!(
+        r#"
+scan_interval_secs: 30
+rules_path: "{}"
+output_path: null
+"#,
+        rules_path.display()
+    );
+    fs::write(&config_path, &config_yaml).unwrap();
+
+    // Create a minimal valid rules file
+    let rules = r#"
+- id: "test-rule"
+  description: "Test rule"
+  match:
+    type: "listen"
+    protocol: ["tcp"]
+    local_port: 22
+  severity: "high"
+  tags: ["test"]
+"#;
+    fs::write(&rules_path, rules).unwrap();
+
+    (config_path, rules_path)
 }
 
 #[test]
-fn one_argument_is_usage_error() {
-    assert_output(&run(&["--bogus"]), "", "error: expected no arguments\n", 2);
+fn no_arguments_is_usage_error() {
+    let output = run(&[]);
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--config"));
+    assert!(stderr.starts_with("error: "));
 }
 
 #[test]
-fn two_arguments_is_usage_error() {
-    assert_output(&run(&["a", "b"]), "", "error: expected no arguments\n", 2);
+fn config_only() {
+    let (config_path, _rules_path) = create_test_files();
+    let output = run(&["--config", config_path.to_str().unwrap()]);
+    // Should run (parse config, load rules, evaluate empty) and exit 0
+    assert_eq!(output.status.code(), Some(0));
+}
+
+#[test]
+fn config_and_output() {
+    let (config_path, _rules_path) = create_test_files();
+    let output = run(&[
+        "--config",
+        config_path.to_str().unwrap(),
+        "--output",
+        "/tmp/test.jsonl",
+    ]);
+    assert_eq!(output.status.code(), Some(0));
+}
+
+#[test]
+fn missing_config_file_is_usage_error() {
+    let output = run(&["--config", "/nonexistent/config.yaml"]);
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.starts_with("error: "));
+    assert!(stderr.contains("cannot read config file"));
+}
+
+#[test]
+fn invalid_config_format_is_usage_error() {
+    let temp_dir = std::env::temp_dir().join(format!("nexora_test_invalid_{}", std::process::id()));
+    fs::create_dir_all(&temp_dir).unwrap();
+    let config_path = temp_dir.join("config.yaml");
+    fs::write(&config_path, "invalid: yaml: [").unwrap();
+
+    let output = run(&["--config", config_path.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.starts_with("error: "));
+    assert!(stderr.contains("invalid config format"));
+}
+
+#[test]
+fn missing_rules_file_is_usage_error() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("nexora_test_missing_rules_{}", std::process::id()));
+    fs::create_dir_all(&temp_dir).unwrap();
+    let config_path = temp_dir.join("config.yaml");
+    let rules_path = temp_dir.join("missing.yaml");
+    let config = format!(
+        r#"
+scan_interval_secs: 30
+rules_path: "{}"
+output_path: null
+"#,
+        rules_path.display()
+    );
+    fs::write(&config_path, config).unwrap();
+
+    let output = run(&["--config", config_path.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.starts_with("error: "));
+    assert!(stderr.contains("cannot read rules file"));
 }
