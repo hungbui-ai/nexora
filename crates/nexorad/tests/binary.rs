@@ -4,7 +4,6 @@
 //! assert its exact stdout, stderr, and exit code.
 
 use std::fs;
-use std::io::Write;
 use std::process::{Command, Output};
 
 const CARGO_BIN_EXE_NEXORAD: &str = env!("CARGO_BIN_EXE_nexorad");
@@ -16,12 +15,6 @@ fn run(args: &[&str]) -> Output {
         .output()
         .expect("failed to run nexorad binary");
     output
-}
-
-fn assert_output(output: &Output, stdout: &str, stderr: &str, code: i32) {
-    assert_eq!(output.status.code(), Some(code));
-    assert_eq!(String::from_utf8_lossy(&output.stdout), stdout);
-    assert_eq!(String::from_utf8_lossy(&output.stderr), stderr);
 }
 
 fn create_test_files() -> (std::path::PathBuf, std::path::PathBuf) {
