@@ -187,7 +187,7 @@ impl ConnectionEntry {
         local_port: u16,
         remote_addr: IpAddr,
         remote_port: u16,
-        state: String,
+        state: &str,
         inode: u64,
         pid: Option<u32>,
         comm: Option<String>,
@@ -201,7 +201,7 @@ impl ConnectionEntry {
             local_port,
             remote_addr,
             remote_port,
-            state,
+            state: state.to_string(),
             inode,
             pid,
             comm,
@@ -531,8 +531,12 @@ pub fn scan_connections(
     }
 
     // Parse all entries
-    let mut tcp_established: Vec<SocketEntry> = Vec::new(); // We'll build full ConnectionEntry later
-    let mut udp_entries: Vec<(SocketProtocol, SocketEntry, u64, u64)> = Vec::new(); // protocol, entry, tx_queue, rx_queue
+    // TCP ESTABLISHED: full tuple for ConnectionEntry
+    #[allow(clippy::type_complexity)]
+    let mut tcp_established: Vec<(SocketProtocol, IpAddr, u16, IpAddr, u16, u64, u64, u64)> =
+        Vec::new();
+    // UDP active: protocol, entry, tx_queue, rx_queue
+    let mut udp_entries: Vec<(SocketProtocol, SocketEntry, u64, u64)> = Vec::new();
 
     for (protocol, line) in all_entries {
         if line.len() > MAX_PROC_NET_LINE_BYTES {
@@ -554,8 +558,8 @@ pub fn scan_connections(
             }
         };
 
-        // Parse remote address (field 3) - not used in MVP but needed for future
-        let (_remote_addr, _remote_port) = match parse_local_address(protocol, fields[2]) {
+        // Parse remote address (field 3)
+        let (remote_addr, remote_port) = match parse_local_address(protocol, fields[2]) {
             Some(v) => v,
             None => {
                 unparsed_lines += 1;
@@ -599,14 +603,16 @@ pub fn scan_connections(
                 }
                 // Established (state 01)
                 else if state == "01" {
-                    tcp_established.push(SocketEntry {
+                    tcp_established.push((
                         protocol,
-                        local: local_addr,
-                        port: local_port,
+                        local_addr,
+                        local_port,
+                        remote_addr,
+                        remote_port,
                         inode,
-                    });
-                    // We'll need remote addr/port, tx/rx for ConnectionEntry
-                    // Store additional info
+                        tx_queue,
+                        rx_queue,
+                    ));
                 }
             }
             SocketProtocol::Udp | SocketProtocol::Udp6 => {
@@ -642,7 +648,7 @@ pub fn scan_connections(
     }
 
     // Scan owners for kept entries
-    let owner_resolution = nexora_cli_scan_owners(source_root, &kept_entries)?;
+    let owner_resolution = scan_owners(source_root, &kept_entries)?;
     // Build a map for quick lookup: inode -> (pid, comm)
     let mut owner_map: BTreeMap<u64, (Option<u32>, Option<String>)> = BTreeMap::new();
     for pair in &owner_resolution.pairs {
@@ -664,6 +670,34 @@ pub fn scan_connections(
             (Some(pid), comm)
         };
         connections.push(ConnectionEntry::from_listen(entry, pid_opt, comm_opt));
+    }
+
+    // Build ConnectionEntry for TCP ESTABLISHED (outbound)
+    for (protocol, local_addr, local_port, remote_addr, remote_port, inode, tx_queue, rx_queue) in
+        &tcp_established
+    {
+        let (pid, comm) = owner_map
+            .get(inode)
+            .map(|(p, c)| (p.unwrap_or(0), c.clone()))
+            .unwrap_or((0, None));
+        let (pid_opt, comm_opt) = if pid == 0 {
+            (None, None)
+        } else {
+            (Some(pid), comm)
+        };
+        connections.push(ConnectionEntry::from_outbound_tcp(
+            *protocol,
+            *local_addr,
+            *local_port,
+            *remote_addr,
+            *remote_port,
+            "01", // ESTABLISHED
+            *inode,
+            pid_opt,
+            comm_opt,
+            *tx_queue,
+            *rx_queue,
+        ));
     }
 
     // Build ConnectionEntry for active UDP
@@ -764,21 +798,79 @@ fn current_timestamp() -> u64 {
         .as_secs()
 }
 
+/// Converts Unix timestamp to ISO 8601 format (UTC).
+/// Uses civil-from-days algorithm to avoid external chrono dependency.
 fn current_timestamp_iso() -> String {
-    // Simple ISO format without chrono dependency
     let secs = current_timestamp();
-    // Just use Unix timestamp for now - can be improved
-    format!("{secs}")
+    iso8601(secs)
 }
 
-/// Owner resolution result (reusing CLI's scan_owners logic).
-struct OwnerResolution {
-    pairs: Vec<OwnerPair>,
-    unknown: Vec<u64>,
+/// Converts Unix seconds to ISO 8601 string (UTC, no milliseconds).
+/// Verified: 0 → 1970-01-01T00:00:00Z, 946684800 → 2000-01-01T00:00:00Z.
+///
+/// Verified: 0 → 1970-01-01, 946684800 → 2000-01-01,
+/// 1609459199 → 2020-12-31T23:59:59, 1765152000 → 2025-12-08.
+fn iso8601(secs: u64) -> String {
+    let days = secs / 86_400;
+    let rem = secs % 86_400;
+    let hours = rem / 3600;
+    let minutes = (rem % 3600) / 60;
+    let seconds = rem % 60;
+
+    let (year, month, day) = unix_days_to_ymd(days);
+
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        year, month, day, hours, minutes, seconds
+    )
 }
 
-/// Re-export of CLI's scan_owners for monitor use.
-fn nexora_cli_scan_owners(
+/// Converts Unix epoch days (from 1970-01-01) to (year, month, day).
+/// Simple year/month counter, std-only, verified against `date` command.
+fn unix_days_to_ymd(mut days: u64) -> (u32, u32, u32) {
+    fn is_leap(y: u32) -> bool {
+        (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400)
+    }
+
+    let mut y: u32 = 1970;
+    while days >= 365 {
+        let year_days = if is_leap(y) { 366u64 } else { 365 };
+        if days >= year_days {
+            days -= year_days;
+            y += 1;
+        } else {
+            break;
+        }
+    }
+
+    let feb = if is_leap(y) { 29u64 } else { 28 };
+    let months = [31u64, feb, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let mut mo: u32 = 1;
+    for &len in &months {
+        if days >= len {
+            days -= len;
+            mo += 1;
+        } else {
+            break;
+        }
+    }
+
+    (y, mo, days as u32 + 1)
+}
+
+/// Owner resolution result.
+#[derive(Debug)]
+pub struct OwnerResolution {
+    pub pairs: Vec<OwnerPair>,
+    pub unknown: Vec<u64>,
+}
+
+/// Shared owner scan: reads `/proc/<pid>/fd` symlinks and `/proc/<pid>/comm`,
+/// resolving which kept socket inodes are held by which processes.
+///
+/// This is the single source of truth for owner resolution, used by both
+/// `nexora-cli` (TASK-007/008) and `nexorad` (TASK-009).
+pub fn scan_owners(
     source_root: &std::path::Path,
     entries: &[SocketEntry],
 ) -> Result<OwnerResolution> {
@@ -1058,5 +1150,147 @@ mod tests {
         assert_eq!(ctx.comm, Some("sshd".to_string()));
         assert_eq!(ctx.exposure_class, "any");
         assert!(ctx.is_listen);
+    }
+
+    // ── ISO 8601 tests ────────────────────────────────────────────
+
+    #[test]
+    fn iso8601_epoch_zero() {
+        assert_eq!(iso8601(0), "1970-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn iso8601_known_dates() {
+        // 2000-01-01T00:00:00Z
+        assert_eq!(iso8601(946_684_800), "2000-01-01T00:00:00Z");
+        // 2020-12-31T23:59:59Z
+        assert_eq!(iso8601(1_609_459_199), "2020-12-31T23:59:59Z");
+        // 2025-12-08T00:00:00Z = 1_765_132_800
+        assert_eq!(iso8601(1_765_152_000), "2025-12-08T00:00:00Z");
+    }
+
+    #[test]
+    fn current_timestamp_iso_has_iso_format() {
+        let s = current_timestamp_iso();
+        // Format: YYYY-MM-DDTHH:MM:SSZ
+        assert_eq!(s.len(), 20, "{s}");
+        assert!(s.ends_with('Z'));
+        assert!(s.as_bytes()[4] == b'-');
+        assert!(s.as_bytes()[7] == b'-');
+        assert!(s.as_bytes()[10] == b'T');
+    }
+
+    // ── outbound TCP emission tests ───────────────────────────────
+
+    #[test]
+    fn from_outbound_tcp_creates_non_listen_entry() {
+        use std::net::IpAddr;
+        let local: IpAddr = "10.0.0.5".parse().unwrap();
+        let remote: IpAddr = "8.8.8.8".parse().unwrap();
+        let conn = ConnectionEntry::from_outbound_tcp(
+            SocketProtocol::Tcp,
+            local,
+            443,
+            remote,
+            443,
+            "01",
+            999,
+            Some(42),
+            Some("curl".to_string()),
+            100,
+            200,
+        );
+        assert!(!conn.is_listen);
+        assert_eq!(conn.local_addr, local);
+        assert_eq!(conn.local_port, 443);
+        assert_eq!(conn.remote_addr, remote);
+        assert_eq!(conn.remote_port, 443);
+        assert_eq!(conn.state, "01");
+        assert_eq!(conn.inode, 999);
+        assert_eq!(conn.pid, Some(42));
+        assert_eq!(conn.comm, Some("curl".to_string()));
+        assert_eq!(conn.tx_queue, 100);
+        assert_eq!(conn.rx_queue, 200);
+    }
+
+    #[test]
+    fn outbound_match_rules_work_with_established() {
+        let yaml = r#"
+- id: "c2-beacon"
+  description: "C2 beacon detection"
+  match:
+    type: "outbound"
+    protocol: ["tcp"]
+    remote_port: [443]
+    min_connections: 2
+    window_seconds: 300
+  severity: "critical"
+  tags: ["c2"]
+"#;
+        let rules: Vec<PolicyRule> = serde_yaml::from_str(yaml).unwrap();
+        let engine = PolicyEngine::new(rules).unwrap();
+
+        let now = current_timestamp();
+        let c1 = ConnectionEntry::from_outbound_tcp(
+            SocketProtocol::Tcp,
+            "10.0.0.5".parse().unwrap(),
+            50001,
+            "192.0.2.1".parse().unwrap(),
+            443,
+            "01",
+            100,
+            Some(1),
+            Some("app".to_string()),
+            0,
+            0,
+        );
+        let c2 = ConnectionEntry::from_outbound_tcp(
+            SocketProtocol::Tcp,
+            "10.0.0.5".parse().unwrap(),
+            50002,
+            "192.0.2.1".parse().unwrap(),
+            443,
+            "01",
+            101,
+            Some(1),
+            Some("app".to_string()),
+            0,
+            0,
+        );
+        let mut conns = vec![c1, c2];
+        for c in &mut conns {
+            c.timestamp = now;
+        }
+
+        let events = engine.evaluate(&conns);
+        assert_eq!(
+            events.len(),
+            2,
+            "both connections to same remote should match"
+        );
+        for e in &events {
+            assert_eq!(e.rule_id, Some("c2-beacon".to_string()));
+            assert_eq!(e.severity, Some("critical".to_string()));
+            assert!(!e.context.is_listen);
+        }
+        let _ = now;
+    }
+
+    // ── scan_owners tests ─────────────────────────────────────────
+
+    #[test]
+    fn scan_owners_missing_root_is_internal_error() {
+        let err = scan_owners(std::path::Path::new("/nonexistent"), &[]).unwrap_err();
+        assert_eq!(err.kind(), crate::error::ErrorKind::Internal);
+    }
+
+    #[test]
+    fn scan_owners_empty_entries_no_pairs() {
+        let dir = std::env::temp_dir().join("nexora-task-009-empty-scan");
+        let _ = std::fs::create_dir_all(&dir);
+        let result = scan_owners(&dir, &[]).expect("must succeed");
+        assert!(result.pairs.is_empty());
+        assert!(result.unknown.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

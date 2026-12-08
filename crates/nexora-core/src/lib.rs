@@ -18,7 +18,8 @@
 //! [`parse_proc_net_line`], [`sanitise_comm`], [`aggregate`], and
 //! [`render_report`]. The monitor surface is re-exported from
 //! [`monitor`]: [`DaemonConfig`], [`PolicyRule`], [`PolicyEngine`],
-//! [`ConnectionEntry`], [`ScanResult`], [`JsonlEvent`].
+//! [`ConnectionEntry`], [`ScanResult`], [`JsonlEvent`],
+//! [`OwnerResolution`], and [`scan_owners`].
 
 pub mod detection;
 pub mod error;
@@ -37,7 +38,8 @@ pub use exposure::{
     MAX_SOCKET_TABLE_LINES, SUMMARY_DEFAULT_TOP, SUMMARY_MAX_TOP,
 };
 pub use monitor::{
-    ConnectionEntry, DaemonConfig, JsonlEvent, PolicyEngine, PolicyRule, ScanResult,
+    scan_owners, ConnectionEntry, DaemonConfig, JsonlEvent, OwnerResolution, PolicyEngine,
+    PolicyRule, ScanResult,
 };
 
 /// The version of the Nexora workspace.
