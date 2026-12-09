@@ -507,3 +507,142 @@ output_path: "{}"
         "expected >=2 appended matches (one per run), got: {content}"
     );
 }
+
+/// Newly created output file must be mode 0600 (events carry pid/comm
+/// inventory). Regression test for the umask-default (0644) open.
+#[cfg(unix)]
+#[test]
+fn output_file_created_with_mode_600() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp_dir = std::env::temp_dir().join(format!("nexora_mode600_test_{}", std::process::id()));
+    fs::create_dir_all(&temp_dir).unwrap();
+
+    let config_path = temp_dir.join("config.yaml");
+    let rules_path = temp_dir.join("rules.yaml");
+    let output_path = temp_dir.join("events.jsonl");
+    let _ = fs::remove_file(&output_path);
+
+    let config_yaml = format!(
+        r#"
+scan_interval_secs: 3600
+rules_path: "{}"
+output_path: "{}"
+"#,
+        rules_path.display(),
+        output_path.display()
+    );
+    fs::write(&config_path, &config_yaml).unwrap();
+    fs::write(
+        &rules_path,
+        r#"
+- id: "ssh-listen"
+  description: "SSH listening"
+  match:
+    type: "listen"
+    protocol: ["tcp"]
+    local_port: 22
+  severity: "high"
+  tags: ["ssh"]
+"#,
+    )
+    .unwrap();
+
+    let mut child = Command::new(CARGO_BIN_EXE_NEXORAD)
+        .args(["--config", config_path.to_str().unwrap()])
+        .env("NEXORA_TEST_PROC_ROOT", fixture_proc_root())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to run nexorad binary");
+
+    std::thread::sleep(Duration::from_secs(2));
+    send_signal(child.id(), "TERM");
+    let status = wait_with_timeout(&mut child, Duration::from_secs(2));
+    assert_eq!(status.code(), Some(0));
+
+    let mode = fs::metadata(&output_path)
+        .expect("output file must exist")
+        .permissions()
+        .mode();
+    assert_eq!(
+        mode & 0o777,
+        0o600,
+        "output file must be 0600, got {mode:o}"
+    );
+}
+
+/// A failing scan (bad /proc root) must not kill the daemon: it logs
+/// `error: scan failed:` and stays alive until SIGTERM (exit 0).
+/// Regression test for `scan_connections(...)?` exiting the process.
+#[cfg(unix)]
+#[test]
+fn scan_failure_does_not_exit_daemon() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("nexora_scanfail_test_{}", std::process::id()));
+    fs::create_dir_all(&temp_dir).unwrap();
+
+    let config_path = temp_dir.join("config.yaml");
+    let rules_path = temp_dir.join("rules.yaml");
+    let config_yaml = format!(
+        r#"
+scan_interval_secs: 3600
+rules_path: "{}"
+output_path: null
+"#,
+        rules_path.display()
+    );
+    fs::write(&config_path, &config_yaml).unwrap();
+    fs::write(
+        &rules_path,
+        r#"
+- id: "ssh-listen"
+  description: "SSH listening"
+  match:
+    type: "listen"
+    protocol: ["tcp"]
+    local_port: 22
+  severity: "high"
+  tags: ["ssh"]
+"#,
+    )
+    .unwrap();
+
+    // Nonexistent proc root: every scan fails.
+    let bad_root = temp_dir.join("no-such-proc");
+    let mut child = Command::new(CARGO_BIN_EXE_NEXORAD)
+        .args(["--config", config_path.to_str().unwrap()])
+        .env("NEXORA_TEST_PROC_ROOT", &bad_root)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to run nexorad binary");
+
+    // Daemon must still be alive after the failed first scan.
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(
+        child.try_wait().expect("try_wait").is_none(),
+        "daemon must survive a failed scan, not exit"
+    );
+
+    send_signal(child.id(), "TERM");
+    let status = wait_with_timeout(&mut child, Duration::from_secs(2));
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "SIGTERM after scan failure must exit 0"
+    );
+
+    let mut stderr = String::new();
+    use std::io::Read;
+    child
+        .stderr
+        .take()
+        .expect("stderr piped")
+        .read_to_string(&mut stderr)
+        .ok();
+    assert!(
+        stderr.contains("error: scan failed:"),
+        "expected scan-failure log on stderr, got: {stderr}"
+    );
+}

@@ -39,15 +39,23 @@ fn run(args: &[String]) -> Result<()> {
     let config = load_config(&config)?;
     let engine = nexora_core::PolicyEngine::from_file(&config.rules_path)?;
 
-    // Determine output destination
+    // Determine output destination. Append mode (never truncate) so a
+    // restart preserves JSONL history; external rotation owns lifetime.
+    // Mode 0600 on creation: events carry pid/comm/inode inventory.
     let output = match config.output_path {
-        Some(ref path) => Output::File(
-            std::fs::OpenOptions::new()
-                .append(true)
-                .create(true)
-                .open(path)
-                .map_err(|_| Error::internal("cannot open output file"))?,
-        ),
+        Some(ref path) => {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.append(true).create(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            Output::File(
+                opts.open(path)
+                    .map_err(|_| Error::internal("cannot open output file"))?,
+            )
+        }
         None => Output::Stdout,
     };
 
@@ -181,11 +189,15 @@ fn run_daemon_loop(
 
         let scan_start = Instant::now();
 
-        // Scan connections
-        let scan_result = nexora_core::scan_connections(&source_root(), &mut prev_udp_state)?;
-
-        // Evaluate policy rules
-        let events = engine.evaluate(&scan_result.connections);
+        // Scan connections. A transient /proc failure must not kill the
+        // daemon: log and retry next cycle (systemd restart-loops on exit).
+        let events = match nexora_core::scan_connections(&source_root(), &mut prev_udp_state) {
+            Ok(scan_result) => engine.evaluate(&scan_result.connections),
+            Err(e) => {
+                eprintln!("error: scan failed: {e}");
+                Vec::new()
+            }
+        };
 
         // Emit events
         for event in &events {
@@ -217,28 +229,26 @@ fn run_daemon_loop(
     Ok(())
 }
 
-/// Writes a JSONL event to the output destination.
+/// Writes one JSON line (event + `\n`) in a single `write_all`.
+/// File output is unbuffered (direct syscall per event) so SIGTERM
+/// loses nothing; stdout is locked once and flushed per event.
 fn write_event(output: &mut Output, json: &str) -> Result<()> {
+    let mut line = Vec::with_capacity(json.len() + 1);
+    line.extend_from_slice(json.as_bytes());
+    line.push(b'\n');
     match output {
         Output::Stdout => {
             let mut stdout = std::io::stdout().lock();
             stdout
-                .write_all(json.as_bytes())
-                .map_err(|_| Error::internal("cannot write to stdout"))?;
-            stdout
-                .write_all(b"\n")
+                .write_all(&line)
                 .map_err(|_| Error::internal("cannot write to stdout"))?;
             stdout
                 .flush()
                 .map_err(|_| Error::internal("cannot flush stdout"))?;
         }
         Output::File(file) => {
-            file.write_all(json.as_bytes())
+            file.write_all(&line)
                 .map_err(|_| Error::internal("cannot write to file"))?;
-            file.write_all(b"\n")
-                .map_err(|_| Error::internal("cannot write to file"))?;
-            file.flush()
-                .map_err(|_| Error::internal("cannot flush file"))?;
         }
     }
     Ok(())
