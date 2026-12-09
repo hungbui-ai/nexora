@@ -15,8 +15,10 @@ use crate::exposure::{
 };
 use serde::{Deserialize, Serialize};
 
-// ponytail: spec's 10,000-connection LRU window not enforced yet; the
-// TASK-007 socket-table caps (MAX_SOCKET_ENTRIES etc.) bound each scan.
+/// Maximum tracked connections (TASK-010 LRU window cap). The value
+/// matches `MAX_SOCKET_ENTRIES`; eviction is silent (no `connection_closed`
+/// event) so an over-cap scan never emits an event storm.
+pub const MAX_TRACKED_CONNECTIONS: usize = 10_000;
 /// Default scan interval seconds.
 pub const DEFAULT_SCAN_INTERVAL_SECS: u64 = 30;
 /// Minimum scan interval seconds.
@@ -485,6 +487,146 @@ impl PolicyEngine {
             results.extend(recent);
         }
         results
+    }
+}
+
+/// Cross-scan connection identity (TASK-010): the 5-tuple plus inode.
+/// Inode belongs to the key because the kernel recycles inodes; without it
+/// two different sockets would merge into one tracked connection. Derived
+/// `Ord` orders by protocol, local then remote address/port, then inode —
+/// the deterministic emit order required by the spec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ConnectionKey {
+    protocol: SocketProtocol,
+    local_addr: IpAddr,
+    local_port: u16,
+    remote_addr: IpAddr,
+    remote_port: u16,
+    inode: u64,
+}
+
+impl From<&ConnectionEntry> for ConnectionKey {
+    fn from(c: &ConnectionEntry) -> Self {
+        ConnectionKey {
+            protocol: c.protocol,
+            local_addr: c.local_addr,
+            local_port: c.local_port,
+            remote_addr: c.remote_addr,
+            remote_port: c.remote_port,
+            inode: c.inode,
+        }
+    }
+}
+
+/// Delta between the previous scan and the current one: connections that
+/// appeared (`opened`) and connections that vanished (`closed`, carrying
+/// their last-seen snapshot). Both lists are ascending by connection key.
+#[derive(Debug, Clone, Default)]
+pub struct Delta {
+    pub opened: Vec<ConnectionEntry>,
+    pub closed: Vec<ConnectionEntry>,
+}
+
+/// Pure cross-scan connection tracker (TASK-010, spec §Semantics).
+/// No I/O: the caller feeds each successful scan's connections and emits
+/// the returned delta. A failed scan must not call `observe` at all —
+/// that is how "scan failure" stays distinct from "everything closed".
+pub struct ConnectionTracker {
+    /// Key -> (last-seen entry snapshot, last-seen scan time).
+    tracked: BTreeMap<ConnectionKey, (ConnectionEntry, u64)>,
+}
+
+impl ConnectionTracker {
+    pub fn new() -> Self {
+        ConnectionTracker {
+            tracked: BTreeMap::new(),
+        }
+    }
+
+    /// Number of currently tracked connections (≤ [`MAX_TRACKED_CONNECTIONS`]).
+    pub fn len(&self) -> usize {
+        self.tracked.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tracked.is_empty()
+    }
+
+    /// Folds one successful scan into the tracker and returns its delta.
+    ///
+    /// Keys absent from `scan` are removed and reported in `closed` —
+    /// unless they were evicted by the LRU cap in an earlier step of this
+    /// same call (eviction is silent). Entries still over the cap after
+    /// the scan are evicted by oldest `last_seen`, tie-break ascending key.
+    pub fn observe(&mut self, scan: &[ConnectionEntry], now: u64) -> Delta {
+        let mut delta = Delta::default();
+        let mut present: BTreeSet<ConnectionKey> = BTreeSet::new();
+        // New keys collected here; pushed to `opened` after the loop in key
+        // order, so opened is sorted regardless of scan input order.
+        let mut opened_keys: BTreeSet<ConnectionKey> = BTreeSet::new();
+
+        for entry in scan {
+            let key = ConnectionKey::from(entry);
+            if !present.insert(key) {
+                continue; // duplicate key within one scan: first wins
+            }
+            match self.tracked.get_mut(&key) {
+                Some((snapshot, last_seen)) => {
+                    *snapshot = entry.clone();
+                    *last_seen = now;
+                }
+                None => {
+                    self.tracked.insert(key, (entry.clone(), now));
+                    opened_keys.insert(key);
+                }
+            }
+        }
+        // LRU cap FIRST (silent): evict by oldest last_seen (tie-break key
+        // asc) before computing closed/opened, so an evicted key can never
+        // surface as a spurious `closed` in this scan.
+        if self.tracked.len() > MAX_TRACKED_CONNECTIONS {
+            let mut by_age: Vec<(u64, ConnectionKey)> = self
+                .tracked
+                .iter()
+                .map(|(k, (_, seen))| (*seen, *k))
+                .collect();
+            by_age.sort();
+            let excess = self.tracked.len() - MAX_TRACKED_CONNECTIONS;
+            for (_, key) in by_age.into_iter().take(excess) {
+                self.tracked.remove(&key);
+            }
+        }
+
+        // Closed: keys tracked before this scan but absent now and not
+        // evicted above. BTreeMap iteration is ascending key order, so
+        // `closed` comes out sorted.
+        let gone: Vec<ConnectionKey> = self
+            .tracked
+            .keys()
+            .filter(|k| !present.contains(k))
+            .copied()
+            .collect();
+        for key in gone {
+            if let Some((snapshot, _)) = self.tracked.remove(&key) {
+                delta.closed.push(snapshot);
+            }
+        }
+
+        // Materialise `opened` from the live map (entries evicted above in
+        // this same call must not appear), ascending by key.
+        for key in &opened_keys {
+            if let Some((snapshot, _)) = self.tracked.get(key) {
+                delta.opened.push(snapshot.clone());
+            }
+        }
+
+        delta
+    }
+}
+
+impl Default for ConnectionTracker {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -1292,5 +1434,90 @@ mod tests {
             "stale UDP inodes must be pruned, got {state:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ── TASK-010: ConnectionTracker ─────────────────────────────────
+
+    fn listen_entry(inode: u64, port: u16, ts: u64) -> ConnectionEntry {
+        let entry = crate::exposure::SocketEntry {
+            protocol: SocketProtocol::Tcp,
+            local: "0.0.0.0".parse().unwrap(),
+            port,
+            inode,
+        };
+        let mut conn = ConnectionEntry::from_listen(&entry, Some(100), Some("sshd".to_string()));
+        conn.timestamp = ts;
+        conn
+    }
+
+    #[test]
+    fn tracker_baseline_then_opened_closed() {
+        let mut tracker = ConnectionTracker::new();
+        let d0 = tracker.observe(&[listen_entry(1, 22, 1000)], 1000);
+        assert_eq!(d0.opened.len(), 1, "first scan is the baseline");
+        assert!(d0.closed.is_empty());
+
+        let d1 = tracker.observe(&[listen_entry(1, 22, 1030)], 1030);
+        assert!(
+            d1.opened.is_empty() && d1.closed.is_empty(),
+            "unchanged: no delta"
+        );
+
+        let d2 = tracker.observe(&[], 1060);
+        assert!(d2.opened.is_empty());
+        assert_eq!(d2.closed.len(), 1);
+        assert_eq!(d2.closed[0].inode, 1, "closed carries last-seen snapshot");
+
+        let d3 = tracker.observe(&[], 1090);
+        assert!(
+            d3.opened.is_empty() && d3.closed.is_empty(),
+            "closed fires once"
+        );
+    }
+
+    #[test]
+    fn tracker_opened_sorted_ascending_by_key() {
+        let mut tracker = ConnectionTracker::new();
+        let d = tracker.observe(
+            &[listen_entry(9, 443, 1000), listen_entry(1, 22, 1000)],
+            1000,
+        );
+        assert_eq!(
+            d.opened.iter().map(|c| c.local_port).collect::<Vec<_>>(),
+            [22, 443],
+            "opened sorted ascending by key"
+        );
+    }
+
+    #[test]
+    fn tracker_eviction_is_silent_and_reappearance_is_opened() {
+        let mut tracker = ConnectionTracker::new();
+        // One entry at t=1000.
+        tracker.observe(&[listen_entry(1, 22, 1000)], 1000);
+        // Flood with MAX_TRACKED_CONNECTIONS fresh keys at t=2000 (new inodes).
+        let flood: Vec<ConnectionEntry> = (0..MAX_TRACKED_CONNECTIONS as u64)
+            .map(|i| listen_entry(10_000 + i, 22, 2000))
+            .collect();
+        let d = tracker.observe(&flood, 2000);
+        assert_eq!(tracker.len(), MAX_TRACKED_CONNECTIONS, "window capped");
+        assert!(d.closed.is_empty(), "evicted keys emit no closed");
+        // The evicted key reappears -> fresh opened.
+        let d2 = tracker.observe(&[listen_entry(1, 22, 2030)], 2030);
+        assert!(
+            d2.opened.iter().any(|c| c.inode == 1),
+            "reappearance is opened"
+        );
+    }
+
+    #[test]
+    fn tracker_reused_inode_same_tuple_is_same_connection() {
+        // Q4 heuristic: same 5-tuple + inode across scans = same connection,
+        // even if owner name changed.
+        let mut tracker = ConnectionTracker::new();
+        tracker.observe(&[listen_entry(7, 22, 1000)], 1000);
+        let mut again = listen_entry(7, 22, 1030);
+        again.comm = Some("renamed".to_string());
+        let d = tracker.observe(&[again], 1030);
+        assert!(d.opened.is_empty() && d.closed.is_empty());
     }
 }

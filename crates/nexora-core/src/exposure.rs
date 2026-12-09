@@ -74,7 +74,7 @@ pub fn limits_error() -> Error {
 /// The socket-table protocol: which `/proc/net` file an entry
 /// came from. The display and sort order is `tcp`, `tcp6`, `udp`,
 /// `udp6`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SocketProtocol {
     Tcp,
     Tcp6,
