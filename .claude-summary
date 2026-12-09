@@ -85,3 +85,4 @@ Dependencies: serde_json, ctrlc trong nexorad; scan_connections export từ nexo
 README.md: bổ sung section "Continuous monitoring daemon (TASK-009)" với config/rules examples, JSONL schema, DSL reference. Cập nhật workspace layout.
 
 Tất cả 187 tests pass (93 core + 75 CLI + 13 nexorad). fmt + clippy clean.
+- TASK-009 PR-C review fixes (e3a38f5): ctrlc termination feature (SIGTERM exit 0), chunked 100ms sleep (<2s shutdown), append output file, UDP state prune in scan_connections, README honesty re LRU/1MiB caps, real SIGTERM regression test. 183 tests pass.
