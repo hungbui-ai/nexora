@@ -263,12 +263,29 @@ pub struct ScanResult {
     pub unparsed_lines: u64,
 }
 
+/// Per-scan counters carried by `scan_summary` events (TASK-010, spec Q2).
+/// Additive field: older JSON consumers ignore it.
+#[derive(Debug, Clone, Serialize)]
+pub struct ScanSummary {
+    /// Total connections seen in this scan.
+    pub connections: usize,
+    /// Connections newly opened this scan.
+    pub opened: usize,
+    /// Connections closed since the previous scan.
+    pub closed: usize,
+    /// Socket-table lines read this scan.
+    pub lines_read: u64,
+    /// Unparsed socket lines this scan.
+    pub unparsed_lines: u64,
+}
+
 /// A JSONL event emitted by the policy engine.
 #[derive(Debug, Clone, Serialize)]
 pub struct JsonlEvent {
     /// ISO 8601 timestamp.
     pub timestamp: String,
-    /// Event type: "policy_match" | "scan_summary".
+    /// Event type: "policy_match" | "connection_opened" | "connection_closed"
+    /// | "scan_summary".
     pub event_type: String,
     /// Rule ID that matched (for policy_match).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -276,6 +293,9 @@ pub struct JsonlEvent {
     /// Severity for policy_match.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub severity: Option<String>,
+    /// Per-scan counters (scan_summary only, TASK-010 Q2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<ScanSummary>,
     /// Context from the connection entry.
     pub context: JsonlContext,
 }
@@ -344,6 +364,12 @@ impl PolicyEngine {
         Self::new(rules)
     }
 
+    /// Read-only view of the loaded rules (TASK-010: the daemon partitions
+    /// evaluation input by rule kind without mutating engine semantics).
+    pub fn rules(&self) -> &[PolicyRule] {
+        &self.rules
+    }
+
     /// Evaluates all rules against the given connections and returns matching events.
     pub fn evaluate(&self, connections: &[ConnectionEntry]) -> Vec<JsonlEvent> {
         let mut events = Vec::new();
@@ -352,13 +378,28 @@ impl PolicyEngine {
         for rule in &self.rules {
             let matches = self.match_rule(rule, connections);
             for conn in matches {
-                events.push(JsonlEvent {
-                    timestamp: now.clone(),
-                    event_type: "policy_match".to_string(),
-                    rule_id: Some(rule.id.clone()),
-                    severity: Some(rule.severity.clone()),
-                    context: JsonlContext::from(&conn),
-                });
+                events.push(policy_match_event(rule, &conn, &now));
+            }
+        }
+        events
+    }
+
+    /// Evaluates only the rules in `subset` (indices into [`Self::rules`])
+    /// over `connections`, preserving rule order. Used by the daemon
+    /// (TASK-010 Q1) to feed opened-only rules a narrower input while
+    /// counting rules keep receiving the full connection set — the engine
+    /// itself stays unchanged.
+    pub fn evaluate_subset(
+        &self,
+        subset: &[usize],
+        connections: &[ConnectionEntry],
+    ) -> Vec<JsonlEvent> {
+        let mut events = Vec::new();
+        let now = current_timestamp_iso();
+        for &idx in subset {
+            let rule = &self.rules[idx];
+            for conn in self.match_rule(rule, connections) {
+                events.push(policy_match_event(rule, &conn, &now));
             }
         }
         events
@@ -488,6 +529,42 @@ impl PolicyEngine {
         }
         results
     }
+}
+
+fn policy_match_event(rule: &PolicyRule, conn: &ConnectionEntry, now: &str) -> JsonlEvent {
+    JsonlEvent {
+        timestamp: now.to_string(),
+        event_type: "policy_match".to_string(),
+        rule_id: Some(rule.id.clone()),
+        severity: Some(rule.severity.clone()),
+        summary: None,
+        context: JsonlContext::from(conn),
+    }
+}
+
+/// Whether an outbound rule counts connections over a window (TASK-010 Q1):
+/// such rules must see the full current set every scan; all other rules
+/// only fire on newly opened connections.
+pub fn is_counting_rule(rule: &PolicyRule) -> bool {
+    matches!(
+        &rule.match_,
+        PolicyMatch::Outbound(m)
+            if m.min_connections.is_some()
+                || m.window_seconds.is_some()
+                || m.unique_destinations.is_some()
+    )
+}
+
+/// Current Unix time in seconds. Public so the daemon can feed the same
+/// clock to [`ConnectionTracker`] that scan entries carry.
+pub fn current_timestamp_pub() -> u64 {
+    current_timestamp()
+}
+
+/// ISO-8601 UTC timestamp for `secs` (public for the daemon's delta and
+/// summary events; same converter policy events use).
+pub fn iso8601_pub(secs: u64) -> String {
+    iso8601(secs)
 }
 
 /// Cross-scan connection identity (TASK-010): the 5-tuple plus inode.
@@ -801,8 +878,21 @@ pub fn scan_connections(
     // `kept_inodes` holds every inode kept this scan (listen + UDP).
     prev_udp_state.retain(|inode, _| kept_inodes.contains(inode));
 
-    // Scan owners for kept entries
-    let owner_resolution = scan_owners(source_root, &kept_entries)?;
+    // Extend the owner scan to outbound TCP inodes too (TASK-010): the
+    // daemon previously emitted outbound entries with unknown owners,
+    // because only kept (listen+UDP) inodes were resolved. The owner scan
+    // itself is capped independently (MAX_PROCESSES_SCANNED etc.).
+    let mut owner_entries: Vec<SocketEntry> = kept_entries.clone();
+    for e in &tcp_established {
+        owner_entries.push(SocketEntry {
+            protocol: e.0,
+            local: e.1,
+            port: e.2,
+            inode: e.5,
+        });
+    }
+    // Scan owners for kept entries plus outbound TCP inodes.
+    let owner_resolution = scan_owners(source_root, &owner_entries)?;
     // Build a map for quick lookup: inode -> (pid, comm)
     let mut owner_map: BTreeMap<u64, (Option<u32>, Option<String>)> = BTreeMap::new();
     for pair in &owner_resolution.pairs {

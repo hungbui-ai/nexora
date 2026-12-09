@@ -21,7 +21,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use nexora_core::{DaemonConfig, Error, PolicyEngine, Result};
+use nexora_core::{
+    ConnectionEntry, ConnectionTracker, DaemonConfig, Delta, Error, JsonlContext, JsonlEvent,
+    PolicyEngine, PolicyMatch, Result, ScanResult, ScanSummary, MAX_REPORT_BYTES,
+};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -180,6 +183,9 @@ fn run_daemon_loop(
 
     let mut prev_udp_state: std::collections::BTreeMap<u64, (u64, u64)> =
         std::collections::BTreeMap::new();
+    // TASK-010: cross-scan delta. Only successful scans feed the tracker;
+    // a failed scan leaves it untouched (not "everything closed").
+    let mut tracker = ConnectionTracker::new();
     let interval = Duration::from_secs(config.scan_interval_secs);
 
     loop {
@@ -191,19 +197,36 @@ fn run_daemon_loop(
 
         // Scan connections. A transient /proc failure must not kill the
         // daemon: log and retry next cycle (systemd restart-loops on exit).
+        // Failed scans do not touch the tracker and emit nothing.
         let events = match nexora_core::scan_connections(&source_root(), &mut prev_udp_state) {
-            Ok(scan_result) => engine.evaluate(&scan_result.connections),
+            Ok(scan_result) => {
+                let now = nexora_core::current_timestamp_pub();
+                let delta = tracker.observe(&scan_result.connections, now);
+                build_scan_events(engine, &scan_result.connections, &delta, &scan_result)
+            }
             Err(e) => {
                 eprintln!("error: scan failed: {e}");
                 Vec::new()
             }
         };
 
-        // Emit events
+        // Emit events under the per-scan output cap (TASK-010 Q3): once the
+        // cap is hit, drop the rest of this scan's events (valid prefix
+        // stays) and warn once on stderr.
+        let mut emitted: usize = 0;
+        let mut truncated = false;
         for event in &events {
             let json = serde_json::to_string(event)
                 .map_err(|_| Error::internal("cannot serialize event"))?;
+            if emitted + json.len() + 1 > MAX_REPORT_BYTES {
+                truncated = true;
+                break;
+            }
+            emitted += json.len() + 1;
             write_event(output, &json)?;
+        }
+        if truncated {
+            eprintln!("warning: scan output truncated");
         }
 
         // Sleep until next interval in chunks so shutdown is observed
@@ -227,6 +250,92 @@ fn run_daemon_loop(
     }
 
     Ok(())
+}
+
+/// Builds one scan's events in spec order (TASK-010): closed (key asc),
+/// opened (key asc), policy_match, then scan_summary.
+///
+/// Q1 partition: listen and non-counting outbound rules evaluate only the
+/// newly opened connections; counting outbound rules (window/min/unique)
+/// evaluate the full current set every scan — the engine itself is
+/// unchanged, only the input slice differs. Rule order is preserved within
+/// each group; groups emit opened-group first, then counting-group (an
+/// accepted simplification: ordering only matters within each group).
+fn build_scan_events(
+    engine: &PolicyEngine,
+    all: &[ConnectionEntry],
+    delta: &Delta,
+    scan: &ScanResult,
+) -> Vec<JsonlEvent> {
+    let ts = nexora_core::iso8601_pub(nexora_core::current_timestamp_pub());
+    let mut events = Vec::new();
+
+    for c in &delta.closed {
+        events.push(JsonlEvent {
+            timestamp: ts.clone(),
+            event_type: "connection_closed".to_string(),
+            rule_id: None,
+            severity: None,
+            summary: None,
+            context: JsonlContext::from(c),
+        });
+    }
+    for c in &delta.opened {
+        events.push(JsonlEvent {
+            timestamp: ts.clone(),
+            event_type: "connection_opened".to_string(),
+            rule_id: None,
+            severity: None,
+            summary: None,
+            context: JsonlContext::from(c),
+        });
+    }
+
+    let rules = engine.rules();
+    let opened_idx: Vec<usize> = rules
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| !nexora_core::is_counting_rule(r))
+        .map(|(i, _)| i)
+        .collect();
+    let counting_idx: Vec<usize> = rules
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| nexora_core::is_counting_rule(r))
+        .map(|(i, _)| i)
+        .collect();
+    events.extend(engine.evaluate_subset(&opened_idx, &delta.opened));
+    events.extend(engine.evaluate_subset(&counting_idx, all));
+
+    let _: Option<PolicyMatch> = None; // (partition uses is_counting_rule)
+    events.push(JsonlEvent {
+        timestamp: ts,
+        event_type: "scan_summary".to_string(),
+        rule_id: None,
+        severity: None,
+        summary: Some(ScanSummary {
+            connections: scan.connections.len(),
+            opened: delta.opened.len(),
+            closed: delta.closed.len(),
+            lines_read: scan.lines_read,
+            unparsed_lines: scan.unparsed_lines,
+        }),
+        // No connection backs a summary; use an empty listen-shaped context
+        // so the wire schema stays uniform across event types.
+        context: JsonlContext {
+            protocol: String::new(),
+            local_addr: String::new(),
+            local_port: 0,
+            remote_addr: String::new(),
+            remote_port: 0,
+            pid: None,
+            comm: None,
+            inode: 0,
+            exposure_class: String::new(),
+            is_listen: false,
+        },
+    });
+    events
 }
 
 /// Writes one JSON line (event + `\n`) in a single `write_all`.
