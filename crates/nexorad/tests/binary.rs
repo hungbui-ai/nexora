@@ -432,3 +432,78 @@ output_path: null
         "must not die by signal: {status:?}"
     );
 }
+
+/// Output file must be opened in append mode: restarting the daemon
+/// must not truncate existing JSONL history (spec Q3). Regression test
+/// for the `File::create` (truncate) bug fixed in the PR-C review.
+#[cfg(unix)]
+#[test]
+fn output_file_append_preserves_existing_history() {
+    let temp_dir = std::env::temp_dir().join(format!("nexora_append_test_{}", std::process::id()));
+    fs::create_dir_all(&temp_dir).unwrap();
+
+    let config_path = temp_dir.join("config.yaml");
+    let rules_path = temp_dir.join("rules.yaml");
+    let output_path = temp_dir.join("events.jsonl");
+
+    // Pre-existing history (e.g. from a previous daemon run).
+    let sentinel = "{\"event_type\":\"previous_run\",\"rule_id\":\"sentinel\"}\n";
+    fs::write(&output_path, sentinel).unwrap();
+
+    let config_yaml = format!(
+        r#"
+scan_interval_secs: 3600
+rules_path: "{}"
+output_path: "{}"
+"#,
+        rules_path.display(),
+        output_path.display()
+    );
+    fs::write(&config_path, &config_yaml).unwrap();
+    fs::write(
+        &rules_path,
+        r#"
+- id: "ssh-listen"
+  description: "SSH listening"
+  match:
+    type: "listen"
+    protocol: ["tcp"]
+    local_port: 22
+  severity: "high"
+  tags: ["ssh"]
+"#,
+    )
+    .unwrap();
+
+    // Two daemon runs against the same output file; SIGTERM-stop each.
+    for run in 1..=2 {
+        let mut child = Command::new(CARGO_BIN_EXE_NEXORAD)
+            .args(["--config", config_path.to_str().unwrap()])
+            .env("NEXORA_TEST_PROC_ROOT", fixture_proc_root())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("failed to run nexorad binary");
+
+        std::thread::sleep(Duration::from_secs(2));
+        send_signal(child.id(), "TERM");
+        let status = wait_with_timeout(&mut child, Duration::from_secs(2));
+        assert_eq!(status.code(), Some(0), "run {run} must exit 0 on SIGTERM");
+    }
+
+    let content = fs::read_to_string(&output_path).expect("read output file");
+    assert!(
+        content.starts_with(sentinel),
+        "append mode must preserve pre-existing history; got: {content}"
+    );
+    assert!(
+        content.contains("ssh-listen"),
+        "daemon events must be appended after history; got: {content}"
+    );
+    // Both runs appended at least one event after the sentinel.
+    let appended = content.strip_prefix(sentinel).unwrap();
+    assert!(
+        appended.matches("ssh-listen").count() >= 2,
+        "expected >=2 appended matches (one per run), got: {content}"
+    );
+}
