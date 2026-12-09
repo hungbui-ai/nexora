@@ -15,9 +15,8 @@ use crate::exposure::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Maximum connections kept in the in-memory sliding window.
-pub const MAX_CONNECTIONS_WINDOW: usize = 10_000;
-
+// ponytail: spec's 10,000-connection LRU window not enforced yet; the
+// TASK-007 socket-table caps (MAX_SOCKET_ENTRIES etc.) bound each scan.
 /// Default scan interval seconds.
 pub const DEFAULT_SCAN_INTERVAL_SECS: u64 = 30;
 /// Minimum scan interval seconds.
@@ -655,6 +654,11 @@ pub fn scan_connections(
         }
     }
 
+    // Prune UDP inodes absent from this scan (dead sockets). Without this
+    // the caller's map grows without bound in a long-running daemon.
+    // `kept_inodes` holds every inode kept this scan (listen + UDP).
+    prev_udp_state.retain(|inode, _| kept_inodes.contains(inode));
+
     // Scan owners for kept entries
     let owner_resolution = scan_owners(source_root, &kept_entries)?;
     // Build a map for quick lookup: inode -> (pid, comm)
@@ -837,8 +841,9 @@ pub struct OwnerResolution {
 /// This is the single source of truth for owner resolution, used by both
 /// `nexora-cli` (TASK-007/008) and `nexorad` (TASK-009).
 ///
-/// **Prune:** Callers should prune `prev_udp_state` inodes that no longer
-/// appear in the scan to prevent unbounded growth in long-running daemons.
+/// **Prune:** `scan_connections` prunes `prev_udp_state` inodes that no
+/// longer appear in the scan, so a long-running daemon's map stays bounded
+/// by the live UDP socket count.
 pub fn scan_owners(
     source_root: &std::path::Path,
     entries: &[SocketEntry],
@@ -1261,5 +1266,31 @@ mod tests {
         assert!(result.pairs.is_empty());
         assert!(result.unknown.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_connections_prunes_stale_udp_inodes() {
+        // Minimal fixture: header-only socket tables (no live sockets).
+        let root =
+            std::env::temp_dir().join(format!("nexora-task-009-prune-{}", std::process::id()));
+        let net = root.join("net");
+        std::fs::create_dir_all(&net).expect("create net dir");
+        let header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt uid  timeout inode\n";
+        for f in ["tcp", "tcp6", "udp", "udp6"] {
+            std::fs::write(net.join(f), header).expect("write fixture table");
+        }
+
+        // Seed dead inodes from a previous scan; none appear in this scan.
+        let mut state: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+        state.insert(111, (0, 0));
+        state.insert(222, (5, 7));
+
+        let result = scan_connections(&root, &mut state).expect("scan must succeed");
+        assert!(result.connections.is_empty());
+        assert!(
+            state.is_empty(),
+            "stale UDP inodes must be pruned, got {state:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

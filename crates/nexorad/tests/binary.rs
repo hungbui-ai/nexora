@@ -48,12 +48,21 @@ fn run_with_timeout(args: &[&str], timeout: Duration) -> Output {
             Ok(None) => {
                 if start.elapsed() >= timeout {
                     let _ = child.kill();
-                    let _ = child.wait();
-                    // Return a synthetic output indicating timeout termination
+                    let status = child.wait().expect("wait after kill");
+                    let mut stdout = Vec::new();
+                    let mut stderr = Vec::new();
+                    if let Some(mut s) = child.stdout.take() {
+                        use std::io::Read;
+                        s.read_to_end(&mut stdout).ok();
+                    }
+                    if let Some(mut s) = child.stderr.take() {
+                        use std::io::Read;
+                        s.read_to_end(&mut stderr).ok();
+                    }
                     return Output {
-                        status: std::process::ExitStatus::from_raw(143), // SIGTERM
-                        stdout: Vec::new(),
-                        stderr: b"timeout".to_vec(),
+                        status,
+                        stdout,
+                        stderr,
                     };
                 }
                 std::thread::sleep(Duration::from_millis(100));
@@ -68,6 +77,35 @@ fn run_with_timeout(args: &[&str], timeout: Duration) -> Output {
 
 fn run(args: &[&str]) -> Output {
     run_with_timeout(args, Duration::from_secs(5))
+}
+
+/// Sends `signal` (e.g. "TERM") to `pid` via /bin/kill. Test-only helper.
+fn send_signal(pid: u32, signal: &str) {
+    let status = Command::new("/bin/kill")
+        .args([format!("-{signal}"), pid.to_string()])
+        .status()
+        .expect("failed to run /bin/kill");
+    assert!(status.success(), "kill -{signal} {pid} failed");
+}
+
+/// Polls `child` until it exits or `timeout` elapses; panics on timeout.
+fn wait_with_timeout(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> std::process::ExitStatus {
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait().expect("try_wait failed") {
+            Some(status) => return status,
+            None => {
+                assert!(
+                    start.elapsed() < timeout,
+                    "child did not exit within {timeout:?}"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
 }
 
 fn create_test_files() -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
@@ -334,4 +372,63 @@ output_path: null
     assert_eq!(first_event["severity"], "medium");
     assert!(!first_event["context"]["is_listen"].as_bool().unwrap());
     assert_eq!(first_event["context"]["remote_port"], 443);
+}
+
+/// SIGTERM must produce graceful shutdown: exit 0 within 2s (spec),
+/// even while the daemon sleeps between scans. Regression test for
+/// ctrlc missing the "termination" feature (exit 143) and one-shot sleep.
+#[cfg(unix)]
+#[test]
+fn sigterm_graceful_shutdown_exit_zero() {
+    let temp_dir = std::env::temp_dir().join(format!("nexora_sigterm_test_{}", std::process::id()));
+    fs::create_dir_all(&temp_dir).unwrap();
+
+    let config_path = temp_dir.join("config.yaml");
+    let rules_path = temp_dir.join("rules.yaml");
+    let config_yaml = format!(
+        r#"
+scan_interval_secs: 3600
+rules_path: "{}"
+output_path: null
+"#,
+        rules_path.display()
+    );
+    fs::write(&config_path, &config_yaml).unwrap();
+    fs::write(
+        &rules_path,
+        r#"
+- id: "ssh-listen"
+  description: "SSH listening"
+  match:
+    type: "listen"
+    protocol: ["tcp"]
+    local_port: 22
+  severity: "high"
+  tags: ["ssh"]
+"#,
+    )
+    .unwrap();
+
+    let mut child = Command::new(CARGO_BIN_EXE_NEXORAD)
+        .args(["--config", config_path.to_str().unwrap()])
+        .env("NEXORA_TEST_PROC_ROOT", fixture_proc_root())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to run nexorad binary");
+
+    // Give the daemon time for its first scan, then send a real SIGTERM.
+    std::thread::sleep(Duration::from_secs(2));
+    send_signal(child.id(), "TERM");
+
+    let status = wait_with_timeout(&mut child, Duration::from_secs(2));
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "SIGTERM must exit 0 grace­fully, got {status:?}"
+    );
+    assert!(
+        status.signal().is_none(),
+        "must not die by signal: {status:?}"
+    );
 }

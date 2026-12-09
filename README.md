@@ -170,10 +170,12 @@ Rules DSL (YAML):
 - `severity`: `"low"` | `"medium"` | `"high"` | `"critical"`
 - `tags`: array of strings for categorization
 
-Signal handling: SIGTERM triggers graceful shutdown — flushes pending output, exits 0.
+Signal handling: SIGINT/SIGTERM trigger graceful shutdown — flushes pending output, exits 0.
 
-Constraints: max 10,000 in-memory connections (LRU eviction), per-scan output ≤ 1 MiB,
-unprivileged (reads `/proc` only), no network bind.
+Constraints: unprivileged (reads `/proc` only), no network bind. Output file is opened
+in append mode (external rotation). ponytail: in-memory LRU window and per-scan 1 MiB
+output cap from the spec are not yet enforced — socket-table caps from TASK-007 still
+apply (fail-fast on oversized inventory).
 
 ## Building
 

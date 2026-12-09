@@ -42,7 +42,11 @@ fn run(args: &[String]) -> Result<()> {
     // Determine output destination
     let output = match config.output_path {
         Some(ref path) => Output::File(
-            std::fs::File::create(path).map_err(|_| Error::internal("cannot open output file"))?,
+            std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(path)
+                .map_err(|_| Error::internal("cannot open output file"))?,
         ),
         None => Output::Stdout,
     };
@@ -190,14 +194,21 @@ fn run_daemon_loop(
             write_event(output, &json)?;
         }
 
-        // Sleep until next interval
+        // Sleep until next interval in chunks so shutdown is observed
+        // promptly (spec: exit < 2s after SIGTERM, even with interval 3600s).
         let elapsed = scan_start.elapsed();
         if elapsed < interval {
-            let sleep_duration = interval - elapsed;
-            std::thread::sleep(sleep_duration);
+            let mut remaining = interval - elapsed;
+            while remaining > Duration::ZERO {
+                if shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                let chunk = remaining.min(Duration::from_millis(100));
+                std::thread::sleep(chunk);
+                remaining -= chunk;
+            }
         }
 
-        // Check shutdown again after sleep
         if shutdown.load(Ordering::SeqCst) {
             break;
         }
