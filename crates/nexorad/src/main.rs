@@ -14,9 +14,14 @@
 //! exit point in `main`.
 
 use std::env;
+use std::fs::File;
+use std::io::Write;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use nexora_core::{DaemonConfig, Error, Result};
+use nexora_core::{DaemonConfig, Error, PolicyEngine, Result};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -33,12 +38,36 @@ fn run(args: &[String]) -> Result<()> {
     let config = parse_args(args)?;
     let config = load_config(&config)?;
     let engine = nexora_core::PolicyEngine::from_file(&config.rules_path)?;
-    let events = engine.evaluate(&[]);
-    // Daemon loop will process events — for now just emit to stdout/stdout-file
-    for event in &events {
-        println!("{}", serde_yaml::to_string(event).unwrap_or_default());
+
+    // Determine output destination. Append mode (never truncate) so a
+    // restart preserves JSONL history; external rotation owns lifetime.
+    // Mode 0600 on creation: events carry pid/comm/inode inventory.
+    let output = match config.output_path {
+        Some(ref path) => {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.append(true).create(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            Output::File(
+                opts.open(path)
+                    .map_err(|_| Error::internal("cannot open output file"))?,
+            )
+        }
+        None => Output::Stdout,
+    };
+
+    // Run daemon loop with signal handling
+    let mut output = output;
+    let result = run_daemon_loop(&config, &engine, &mut output);
+    flush_output(&mut output);
+
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) => Err(e),
     }
-    Ok(())
 }
 
 /// Parses CLI arguments: `--config <path>` (required), `--output <path>` (optional).
@@ -111,6 +140,130 @@ fn load_config(args: &Args) -> Result<DaemonConfig> {
 /// Prints `error: {err}` to stderr.
 fn report(err: &Error) {
     eprintln!("error: {err}");
+}
+
+/// Output destination for JSONL events.
+enum Output {
+    Stdout,
+    File(File),
+}
+
+/// Source root for /proc scanning. Production: `/proc`.
+/// Debug test seam: when NEXORA_TEST_PROC_ROOT is set, use that directory.
+#[cfg(debug_assertions)]
+fn source_root() -> std::path::PathBuf {
+    match env::var("NEXORA_TEST_PROC_ROOT") {
+        Ok(value) if !value.is_empty() => std::path::PathBuf::from(value),
+        _ => std::path::PathBuf::from("/proc"),
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn source_root() -> std::path::PathBuf {
+    std::path::PathBuf::from("/proc")
+}
+
+/// Daemon loop with periodic scanning and signal handling.
+fn run_daemon_loop(
+    config: &DaemonConfig,
+    engine: &PolicyEngine,
+    output: &mut Output,
+) -> Result<()> {
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_clone = shutdown.clone();
+
+    // Set up SIGTERM handler
+    ctrlc::set_handler(move || {
+        shutdown_clone.store(true, Ordering::SeqCst);
+    })
+    .map_err(|_| Error::internal("cannot set signal handler"))?;
+
+    let mut prev_udp_state: std::collections::BTreeMap<u64, (u64, u64)> =
+        std::collections::BTreeMap::new();
+    let interval = Duration::from_secs(config.scan_interval_secs);
+
+    loop {
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+
+        let scan_start = Instant::now();
+
+        // Scan connections. A transient /proc failure must not kill the
+        // daemon: log and retry next cycle (systemd restart-loops on exit).
+        let events = match nexora_core::scan_connections(&source_root(), &mut prev_udp_state) {
+            Ok(scan_result) => engine.evaluate(&scan_result.connections),
+            Err(e) => {
+                eprintln!("error: scan failed: {e}");
+                Vec::new()
+            }
+        };
+
+        // Emit events
+        for event in &events {
+            let json = serde_json::to_string(event)
+                .map_err(|_| Error::internal("cannot serialize event"))?;
+            write_event(output, &json)?;
+        }
+
+        // Sleep until next interval in chunks so shutdown is observed
+        // promptly (spec: exit < 2s after SIGTERM, even with interval 3600s).
+        let elapsed = scan_start.elapsed();
+        if elapsed < interval {
+            let mut remaining = interval - elapsed;
+            while remaining > Duration::ZERO {
+                if shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                let chunk = remaining.min(Duration::from_millis(100));
+                std::thread::sleep(chunk);
+                remaining -= chunk;
+            }
+        }
+
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+    }
+
+    Ok(())
+}
+
+/// Writes one JSON line (event + `\n`) in a single `write_all`.
+/// File output is unbuffered (direct syscall per event) so SIGTERM
+/// loses nothing; stdout is locked once and flushed per event.
+fn write_event(output: &mut Output, json: &str) -> Result<()> {
+    let mut line = Vec::with_capacity(json.len() + 1);
+    line.extend_from_slice(json.as_bytes());
+    line.push(b'\n');
+    match output {
+        Output::Stdout => {
+            let mut stdout = std::io::stdout().lock();
+            stdout
+                .write_all(&line)
+                .map_err(|_| Error::internal("cannot write to stdout"))?;
+            stdout
+                .flush()
+                .map_err(|_| Error::internal("cannot flush stdout"))?;
+        }
+        Output::File(file) => {
+            file.write_all(&line)
+                .map_err(|_| Error::internal("cannot write to file"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Flushes any buffered output.
+fn flush_output(output: &mut Output) {
+    match output {
+        Output::Stdout => {
+            let _ = std::io::stdout().lock().flush();
+        }
+        Output::File(file) => {
+            let _ = file.flush();
+        }
+    }
 }
 
 #[cfg(test)]

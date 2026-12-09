@@ -2,30 +2,29 @@
 
 Open-source Linux-first security agent and local security engine for Nexora.
 
-> **Bootstrap workspace skeleton plus the first two detection features.**
-> This repository currently contains a minimal, building Rust
-> workspace: a shared core library, a daemon binary, and a CLI
-> binary. The CLI already implements two read-only detection reports:
-> SSH brute-force detection from an operator-supplied log file
-> (TASK-005) and a host-exposure inventory report of the local
-> listening TCP and bound UDP sockets (TASK-007). It performs no
-> protection, firewall, vulnerability, remediation, scoring, or AI
-> behaviour. Those capabilities belong to later phases of the Nexora
-> roadmap.
+> This repository contains a Rust workspace with a shared core library,
+> a continuous monitoring daemon, and a CLI binary. The CLI implements
+> three read-only detection reports: SSH brute-force detection (TASK-005),
+> host-exposure inventory (TASK-007), and host-exposure summary (TASK-008).
+> The daemon (TASK-009) performs periodic scanning of listening and
+> outbound connections, evaluates policy rules, and emits JSONL events
+> for SIEM integration. No protection, firewall, vulnerability, remediation,
+> scoring, or AI behaviour — those belong to later roadmap phases.
 
 ## Workspace layout
 
 - `crates/nexora-core` — shared core library: version and identifier,
-  shared error contracts (TASK-003), the SSH brute-force detection
-  parser (TASK-005), and the host-exposure inventory parser and
-  report builder (TASK-007).
-- `crates/nexorad` — daemon binary. Prints its version, states that it
-  does not start a daemon in this build, and exits. It starts no daemon,
-  binds no socket, and performs no security function.
+  shared error contracts (TASK-003), SSH brute-force detection (TASK-005),
+  host-exposure inventory parser and report builder (TASK-007),
+  host-exposure summary (TASK-008), and continuous monitoring core
+  (TASK-009: scanner, policy engine, JSONL serializer).
+- `crates/nexorad` — continuous monitoring daemon. Scans `/proc/net`
+  tables for listening and outbound connections, evaluates YAML policy
+  rules, emits JSONL events to stdout or file. Supports configurable
+  interval (10–3600s), SIGTERM graceful shutdown.
 - `crates/nexora-cli` — CLI binary. Supports `--version` (`-V`),
-  `--help` (`-h`), `detect-ssh-brute-force --log <path>`
-  (TASK-005), and `report-host-exposure` (TASK-007); any other
-  invocation prints usage to stderr and exits 2.
+  `--help` (`-h`), `detect-ssh-brute-force --log <path>` (TASK-005),
+  `report-host-exposure` (TASK-007), and `report-host-exposure-summary [--top N]` (TASK-008).
 
 ## Detection report (TASK-005)
 
@@ -84,7 +83,99 @@ a UID, username, command line, environment, executable path, or
 remote socket address.
 
 Rust edition 2021, Cargo resolver 2, version 0.1.0, licence
-MIT OR Apache-2.0, zero external dependencies. `Cargo.lock` is checked in.
+MIT OR Apache-2.0. External dependencies: `serde_yaml` (config/rules),
+`serde_json` (JSONL output), `ctrlc` (signal handling). `Cargo.lock` is checked in.
+
+## Continuous monitoring daemon (TASK-009)
+
+```sh
+# Create config file
+cat > /etc/nexora/config.yaml << 'EOF'
+scan_interval_secs: 30
+rules_path: "/etc/nexora/rules.yaml"
+output_path: "/var/log/nexora/events.jsonl"
+EOF
+
+# Create rules file
+cat > /etc/nexora/rules.yaml << 'EOF'
+- id: "public-ssh"
+  description: "SSH listening on public interface"
+  match:
+    type: "listen"
+    protocol: ["tcp", "tcp6"]
+    local_port: 22
+    exposure_class: "public"
+  severity: "high"
+  tags: ["exposure", "ssh"]
+
+- id: "c2-beacon"
+  description: "Repeated outbound to same rare destination"
+  match:
+    type: "outbound"
+    protocol: ["tcp"]
+    remote_port: [443, 80, 8080, 8443]
+    min_connections: 5
+    window_seconds: 300
+    unique_destinations: 1
+  severity: "critical"
+  tags: ["c2", "beacon"]
+EOF
+
+# Run daemon
+cargo run -p nexorad -- --config /etc/nexora/config.yaml
+```
+
+The daemon runs foreground, scanning `/proc/net` tables every `scan_interval_secs`
+(default 30s, range 10–3600s). Each scan:
+
+1. **Host-exposure inventory** — listening TCP (state 0A/LISTEN) and bound UDP sockets
+2. **Outbound connections** — TCP ESTABLISHED (state 01), active UDP (heuristic: tx/rx queue delta)
+3. **Owner resolution** — maps socket inodes to PID and process name via `/proc/<pid>/fd`
+4. **Policy evaluation** — rules matched against connections produce `policy_match` JSONL events
+5. **Output** — JSONL lines to stdout (default) or file (`output_path`)
+
+JSONL event schema:
+```json
+{
+  "timestamp": "2026-12-08T10:30:45Z",
+  "event_type": "policy_match",
+  "rule_id": "public-ssh",
+  "severity": "high",
+  "context": {
+    "protocol": "tcp",
+    "local_addr": "0.0.0.0",
+    "local_port": 22,
+    "remote_addr": "0.0.0.0",
+    "remote_port": 0,
+    "pid": 1234,
+    "comm": "sshd",
+    "inode": 456789,
+    "exposure_class": "public",
+    "is_listen": true
+  }
+}
+```
+
+Rules DSL (YAML):
+- `match.type`: `"listen"` or `"outbound"`
+- `match.protocol`: array of `"tcp"`, `"tcp6"`, `"udp"`, `"udp6"` (default: all)
+- `match.local_port`: exact port (listen)
+- `match.local_port_range`: `[min, max]` inclusive (listen)
+- `match.exposure_class`: `"any"` | `"loopback"` | `"private"` | `"public"` (listen)
+- `match.owner`: `"known"` | `"unknown"` (listen)
+- `match.remote_port`: array of ports (outbound)
+- `match.min_connections`: minimum connections to same destination in window (outbound)
+- `match.window_seconds`: time window for connection counting (outbound, default 300)
+- `match.unique_destinations`: max unique destinations for beacon detection (outbound)
+- `severity`: `"low"` | `"medium"` | `"high"` | `"critical"`
+- `tags`: array of strings for categorization
+
+Signal handling: SIGINT/SIGTERM trigger graceful shutdown — flushes pending output, exits 0.
+
+Constraints: unprivileged (reads `/proc` only), no network bind. Output file is opened
+in append mode (external rotation). ponytail: in-memory LRU window and per-scan 1 MiB
+output cap from the spec are not yet enforced — socket-table caps from TASK-007 still
+apply (fail-fast on oversized inventory).
 
 ## Building
 

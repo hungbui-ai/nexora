@@ -38,8 +38,8 @@ pub use exposure::{
     MAX_SOCKET_TABLE_LINES, SUMMARY_DEFAULT_TOP, SUMMARY_MAX_TOP,
 };
 pub use monitor::{
-    scan_owners, ConnectionEntry, DaemonConfig, JsonlEvent, OwnerResolution, PolicyEngine,
-    PolicyRule, ScanResult,
+    scan_connections, scan_owners, ConnectionEntry, DaemonConfig, JsonlEvent, OwnerResolution,
+    PolicyEngine, PolicyRule, ScanResult,
 };
 
 /// The version of the Nexora workspace.
