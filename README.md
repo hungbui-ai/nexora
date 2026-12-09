@@ -6,10 +6,11 @@ Open-source Linux-first security agent and local security engine for Nexora.
 > a continuous monitoring daemon, and a CLI binary. The CLI implements
 > three read-only detection reports: SSH brute-force detection (TASK-005),
 > host-exposure inventory (TASK-007), and host-exposure summary (TASK-008).
-> The daemon (TASK-009) performs periodic scanning of listening and
-> outbound connections, evaluates policy rules, and emits JSONL events
-> for SIEM integration. No protection, firewall, vulnerability, remediation,
-> scoring, or AI behaviour — those belong to later roadmap phases.
+> The daemon (TASK-009, TASK-010) performs periodic scanning of listening
+> and outbound connections, tracks connection open/close deltas, evaluates
+> policy rules, and emits JSONL events for SIEM integration. No protection,
+> firewall, vulnerability, remediation, scoring, or AI behaviour — those
+> belong to later roadmap phases.
 
 ## Workspace layout
 
@@ -17,7 +18,8 @@ Open-source Linux-first security agent and local security engine for Nexora.
   shared error contracts (TASK-003), SSH brute-force detection (TASK-005),
   host-exposure inventory parser and report builder (TASK-007),
   host-exposure summary (TASK-008), and continuous monitoring core
-  (TASK-009: scanner, policy engine, JSONL serializer).
+  (TASK-009: scanner, policy engine, JSONL serializer; TASK-010:
+  connection tracker with delta events).
 - `crates/nexorad` — continuous monitoring daemon. Scans `/proc/net`
   tables for listening and outbound connections, evaluates YAML policy
   rules, emits JSONL events to stdout or file. Supports configurable
@@ -86,7 +88,7 @@ Rust edition 2021, Cargo resolver 2, version 0.1.0, licence
 MIT OR Apache-2.0. External dependencies: `serde_yaml` (config/rules),
 `serde_json` (JSONL output), `ctrlc` (signal handling). `Cargo.lock` is checked in.
 
-## Continuous monitoring daemon (TASK-009)
+## Continuous monitoring daemon (TASK-009, TASK-010 delta events)
 
 ```sh
 # Create config file
@@ -131,10 +133,25 @@ The daemon runs foreground, scanning `/proc/net` tables every `scan_interval_sec
 1. **Host-exposure inventory** — listening TCP (state 0A/LISTEN) and bound UDP sockets
 2. **Outbound connections** — TCP ESTABLISHED (state 01), active UDP (heuristic: tx/rx queue delta)
 3. **Owner resolution** — maps socket inodes to PID and process name via `/proc/<pid>/fd`
-4. **Policy evaluation** — rules matched against connections produce `policy_match` JSONL events
-5. **Output** — JSONL lines to stdout (default) or file (`output_path`)
+   (listening sockets and outbound TCP connections)
+4. **Connection delta** — the tracker diffs each scan's connection keys
+   `(protocol, local/remote addr:port, inode)` against the previous scan and emits
+   `connection_opened` when a key appears and `connection_closed` (with the last-seen
+   context) when it disappears. First scan emits `opened` for every key; identity ignores
+   tx/rx queue depths, so activity alone never produces a delta. At most 10,000 keys are
+   tracked (LRU); keys aged out silently never produce a `connection_closed`.
+5. **Policy evaluation** — counting/outbound rules (min_connections/window) still evaluate
+   against the full current connection set on every scan; other rule types evaluate only
+   against connections opened in this scan, so a long-lived listener produces one
+   `policy_match`, not one per scan.
+6. **Output** — emit order per scan is `connection_closed`, then `connection_opened`, then
+   `policy_match`, then `scan_summary`. Output is JSONL to stdout (default) or file
+   (`output_path`, append mode). A per-scan 1 MiB output cap drops the remainder of an
+   oversized scan (one `warning: scan output truncated` line on stderr); the valid prefix
+   is kept.
 
-JSONL event schema:
+JSONL event schema (`policy_match` shown; `connection_opened`/`connection_closed` share the
+same shape with their own `event_type`, closed events carry the last-seen connection):
 ```json
 {
   "timestamp": "2026-12-08T10:30:45Z",
@@ -156,26 +173,22 @@ JSONL event schema:
 }
 ```
 
-Rules DSL (YAML):
-- `match.type`: `"listen"` or `"outbound"`
-- `match.protocol`: array of `"tcp"`, `"tcp6"`, `"udp"`, `"udp6"` (default: all)
-- `match.local_port`: exact port (listen)
-- `match.local_port_range`: `[min, max]` inclusive (listen)
-- `match.exposure_class`: `"any"` | `"loopback"` | `"private"` | `"public"` (listen)
-- `match.owner`: `"known"` | `"unknown"` (listen)
-- `match.remote_port`: array of ports (outbound)
-- `match.min_connections`: minimum connections to same destination in window (outbound)
-- `match.window_seconds`: time window for connection counting (outbound, default 300)
-- `match.unique_destinations`: max unique destinations for beacon detection (outbound)
-- `severity`: `"low"` | `"medium"` | `"high"` | `"critical"`
-- `tags`: array of strings for categorization
+`scan_summary` is emitted once per successful scan (additive field):
+```json
+{
+  "timestamp": "2026-12-08T10:31:15Z",
+  "event_type": "scan_summary",
+  "summary": {"connections": 42, "opened": 1, "closed": 0, "lines_read": 1204, "unparsed_lines": 3}
+}
+```
 
 Signal handling: SIGINT/SIGTERM trigger graceful shutdown — flushes pending output, exits 0.
 
 Constraints: unprivileged (reads `/proc` only), no network bind. Output file is opened
-in append mode (external rotation). ponytail: in-memory LRU window and per-scan 1 MiB
-output cap from the spec are not yet enforced — socket-table caps from TASK-007 still
-apply (fail-fast on oversized inventory).
+in append mode (external rotation). The 10,000-key tracker window silently ages out idle
+keys (LRU) — forgetful continuation, see spec TASK-010; the per-scan 1 MiB output cap is
+enforced. Known heuristic limitation: if the kernel reuses an inode for the same 5-tuple
+within one scan interval, the delta misses that `opened`/`closed` pair.
 
 ## Building
 
