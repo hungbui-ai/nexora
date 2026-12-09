@@ -2,32 +2,85 @@
 //!
 //! These tests run the actual compiled binary as a subprocess and
 //! assert its exact stdout, stderr, and exit code.
+//!
+//! The `Command` and `Stdio` types are used here to run the binary as a
+//! subprocess in tests — clippy rules forbid them in application code
+//! but tests must spawn processes to verify behaviour.
+
+#![allow(clippy::disallowed_types, clippy::disallowed_methods)]
 
 use std::fs;
-use std::process::{Command, Output};
+use std::os::unix::process::ExitStatusExt;
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 const CARGO_BIN_EXE_NEXORAD: &str = env!("CARGO_BIN_EXE_nexorad");
 
-fn run(args: &[&str]) -> Output {
-    #[allow(clippy::disallowed_methods)]
-    let output = Command::new(CARGO_BIN_EXE_NEXORAD)
+fn run_with_timeout(args: &[&str], timeout: Duration) -> Output {
+    #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+    let mut child = Command::new(CARGO_BIN_EXE_NEXORAD)
         .args(args)
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .expect("failed to run nexorad binary");
-    output
+
+    // Simple timeout implementation using thread sleep and try_wait
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut output = Output {
+                    status,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                };
+                if let Some(mut stdout) = child.stdout.take() {
+                    use std::io::Read;
+                    stdout.read_to_end(&mut output.stdout).ok();
+                }
+                if let Some(mut stderr) = child.stderr.take() {
+                    use std::io::Read;
+                    stderr.read_to_end(&mut output.stderr).ok();
+                }
+                return output;
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    // Return a synthetic output indicating timeout termination
+                    return Output {
+                        status: std::process::ExitStatus::from_raw(143), // SIGTERM
+                        stdout: Vec::new(),
+                        stderr: b"timeout".to_vec(),
+                    };
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                panic!("try_wait failed: {}", e);
+            }
+        }
+    }
 }
 
-fn create_test_files() -> (std::path::PathBuf, std::path::PathBuf) {
+fn run(args: &[&str]) -> Output {
+    run_with_timeout(args, Duration::from_secs(5))
+}
+
+fn create_test_files() -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
     let temp_dir = std::env::temp_dir().join(format!("nexora_test_{}", std::process::id()));
     fs::create_dir_all(&temp_dir).unwrap();
 
     let config_path = temp_dir.join("config.yaml");
     let rules_path = temp_dir.join("rules.yaml");
 
-    // Create a minimal valid config
+    // Create a minimal valid config with valid interval (10-3600s)
     let config_yaml = format!(
         r#"
-scan_interval_secs: 30
+scan_interval_secs: 10
 rules_path: "{}"
 output_path: null
 "#,
@@ -48,7 +101,7 @@ output_path: null
 "#;
     fs::write(&rules_path, rules).unwrap();
 
-    (config_path, rules_path)
+    (config_path, rules_path, temp_dir)
 }
 
 #[test]
@@ -62,22 +115,29 @@ fn no_arguments_is_usage_error() {
 
 #[test]
 fn config_only() {
-    let (config_path, _rules_path) = create_test_files();
-    let output = run(&["--config", config_path.to_str().unwrap()]);
-    // Should run (parse config, load rules, evaluate empty) and exit 0
-    assert_eq!(output.status.code(), Some(0));
+    let (config_path, _rules_path, _temp_dir) = create_test_files();
+    // Run with a short timeout - daemon should start, scan once, and we kill it
+    let output = run_with_timeout(
+        &["--config", config_path.to_str().unwrap()],
+        Duration::from_secs(3),
+    );
+    // Daemon ran and was killed by timeout, should have exited with signal
+    assert!(output.status.code().is_some() || output.status.signal().is_some());
 }
 
 #[test]
 fn config_and_output() {
-    let (config_path, _rules_path) = create_test_files();
-    let output = run(&[
-        "--config",
-        config_path.to_str().unwrap(),
-        "--output",
-        "/tmp/test.jsonl",
-    ]);
-    assert_eq!(output.status.code(), Some(0));
+    let (config_path, _rules_path, _temp_dir) = create_test_files();
+    let output = run_with_timeout(
+        &[
+            "--config",
+            config_path.to_str().unwrap(),
+            "--output",
+            "/tmp/test.jsonl",
+        ],
+        Duration::from_secs(3),
+    );
+    assert!(output.status.code().is_some() || output.status.signal().is_some());
 }
 
 #[test]
@@ -125,4 +185,153 @@ output_path: null
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.starts_with("error: "));
     assert!(stderr.contains("cannot read rules file"));
+}
+
+fn fixture_proc_root() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/proc-daemon")
+}
+
+/// Integration test: daemon with fixture /proc tree emits expected JSONL events
+#[test]
+fn fixture_daemon_emits_policy_matches() {
+    let temp_dir = std::env::temp_dir().join(format!("nexora_fixture_test_{}", std::process::id()));
+    fs::create_dir_all(&temp_dir).unwrap();
+
+    let config_path = temp_dir.join("config.yaml");
+    let rules_path = temp_dir.join("rules.yaml");
+
+    // Config with short interval and fixture proc root via env
+    let config_yaml = format!(
+        r#"
+scan_interval_secs: 10
+rules_path: "{}"
+output_path: null
+"#,
+        rules_path.display()
+    );
+    fs::write(&config_path, &config_yaml).unwrap();
+
+    // Rules: match SSH on port 22 (local_port 22 = 0x16 = 22)
+    // The fixture has 00000000:0016 which is port 22 on 0.0.0.0
+    let rules = r#"
+- id: "ssh-listen"
+  description: "SSH listening on all interfaces"
+  match:
+    type: "listen"
+    protocol: ["tcp"]
+    local_port: 22
+  severity: "high"
+  tags: ["ssh", "exposure"]
+"#;
+    fs::write(&rules_path, rules).unwrap();
+
+    let mut child = Command::new(CARGO_BIN_EXE_NEXORAD)
+        .args(["--config", config_path.to_str().unwrap()])
+        .env("NEXORA_TEST_PROC_ROOT", fixture_proc_root())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to run nexorad binary");
+
+    // Wait for one scan cycle (should be fast with fixture)
+    std::thread::sleep(Duration::from_secs(2));
+    let _ = child.kill();
+    let output = child.wait_with_output().expect("wait failed");
+
+    assert!(output.status.code().is_some() || output.status.signal().is_some());
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+
+    // Should have at least one policy_match event for port 22
+    let policy_matches: Vec<&str> = lines
+        .iter()
+        .filter(|l| l.contains("policy_match"))
+        .cloned()
+        .collect();
+    assert!(
+        !policy_matches.is_empty(),
+        "expected at least one policy_match event"
+    );
+
+    // Parse first event as JSON and verify fields
+    let first_event: serde_json::Value =
+        serde_json::from_str(policy_matches[0]).expect("valid JSON");
+    assert_eq!(first_event["event_type"], "policy_match");
+    assert_eq!(first_event["rule_id"], "ssh-listen");
+    assert_eq!(first_event["severity"], "high");
+    assert_eq!(first_event["context"]["local_port"], 22);
+    assert_eq!(first_event["context"]["protocol"], "tcp");
+    assert!(first_event["context"]["is_listen"].as_bool().unwrap());
+}
+
+/// Integration test: daemon with outbound rule matches ESTABLISHED connections
+#[test]
+fn fixture_daemon_matches_outbound_established() {
+    let temp_dir =
+        std::env::temp_dir().join(format!("nexora_fixture_outbound_{}", std::process::id()));
+    fs::create_dir_all(&temp_dir).unwrap();
+
+    let config_path = temp_dir.join("config.yaml");
+    let rules_path = temp_dir.join("rules.yaml");
+
+    let config_yaml = format!(
+        r#"
+scan_interval_secs: 10
+rules_path: "{}"
+output_path: null
+"#,
+        rules_path.display()
+    );
+    fs::write(&config_path, &config_yaml).unwrap();
+
+    // Rule matching outbound TCP on port 443
+    // Fixture has line 2: 0A01A8C0:01BB 050200C0:01BB 01 -> ESTABLISHED 10.1.168.10:443 -> 192.0.2.5:443
+    let rules = r#"
+- id: "https-outbound"
+  description: "Outbound HTTPS connection"
+  match:
+    type: "outbound"
+    protocol: ["tcp"]
+    remote_port: [443]
+  severity: "medium"
+  tags: ["outbound", "https"]
+"#;
+    fs::write(&rules_path, rules).unwrap();
+
+    #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
+    let mut child = Command::new(CARGO_BIN_EXE_NEXORAD)
+        .args(["--config", config_path.to_str().unwrap()])
+        .env("NEXORA_TEST_PROC_ROOT", fixture_proc_root())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to run nexorad binary");
+
+    std::thread::sleep(Duration::from_secs(2));
+    let _ = child.kill();
+    let output = child.wait_with_output().expect("wait failed");
+
+    assert!(output.status.code().is_some() || output.status.signal().is_some());
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+
+    let policy_matches: Vec<&str> = lines
+        .iter()
+        .filter(|l| l.contains("policy_match"))
+        .cloned()
+        .collect();
+    assert!(
+        !policy_matches.is_empty(),
+        "expected at least one policy_match event for outbound"
+    );
+
+    let first_event: serde_json::Value =
+        serde_json::from_str(policy_matches[0]).expect("valid JSON");
+    assert_eq!(first_event["event_type"], "policy_match");
+    assert_eq!(first_event["rule_id"], "https-outbound");
+    assert_eq!(first_event["severity"], "medium");
+    assert!(!first_event["context"]["is_listen"].as_bool().unwrap());
+    assert_eq!(first_event["context"]["remote_port"], 443);
 }

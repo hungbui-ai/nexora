@@ -1,3 +1,21 @@
+TASK-009 (Continuous Monitoring Daemon + Outbound Exposure + Policy Alerts) — PR-A merged.
+
+Core (nexora-core/src/monitor.rs):
+- ConnectionEntry: LISTEN + ESTABLISHED TCP + active UDP (tx/rx delta heuristic)
+- Owner resolution: shared scan_owners() from exposure.rs (deduped)
+- PolicyEngine: rules DSL (YAML), match listen/outbound, severity mapping
+- JsonlEvent + JsonlContext: structured output for SIEM (timestamp ISO 8601)
+- Config: DaemonConfig, PolicyRule, ScanInterval (10s–3600s)
+- 93 unit tests (config validation, YAML parsing, policy matching, iso8601, scan_owners)
+
+CLI (nexora-cli): Reuses scan_owners from core. TASK-007/008 unchanged.
+
+Daemon (nexorad): PR-B merged — config/rules loading, signal handling (SIGTERM), periodic scan loop, JSONL output to stdout/file, prev_udp_state prune on each scan.
+
+All 174 workspace tests pass. fmt + clippy clean. CI linux pass.
+
+---
+
 TASK-008 (Host Exposure Summary, Top-N Report) completed and merged.
 
 Core (nexora-core/src/exposure.rs):
@@ -47,3 +65,23 @@ NEXORA_TEST_PROC_ROOT.
 
 All 133 workspace tests pass. Binary runs successfully on live /proc
 producing 38 entries (9 known owners, 29 unknown).
+---
+
+TASK-009 hoàn thành PR-C (daemon loop) + PR-D (integration tests, README):
+
+Daemon loop (nexorad/src/main.rs):
+- run_daemon_loop: periodic scan_connections() → PolicyEngine.evaluate() → JSONL output
+- SIGTERM handler (ctrlc) → AtomicBool shutdown, flush output, exit 0
+- Output: stdout hoặc file (--output override config.output_path)
+- Test seam NEXORA_TEST_PROC_ROOT (debug-only, như nexora-cli)
+
+Integration tests (nexorad/tests/binary.rs, fixtures/proc-daemon/):
+- fixture_daemon_emits_policy_matches: SSH port 22 rule → assert JSONL fields
+- fixture_daemon_matches_outbound_established: HTTPS outbound rule → assert is_listen=false
+- Config tests với timeout (daemon foreground không exit)
+
+Dependencies: serde_json, ctrlc trong nexorad; scan_connections export từ nexora-core.
+
+README.md: bổ sung section "Continuous monitoring daemon (TASK-009)" với config/rules examples, JSONL schema, DSL reference. Cập nhật workspace layout.
+
+Tất cả 187 tests pass (93 core + 75 CLI + 13 nexorad). fmt + clippy clean.
