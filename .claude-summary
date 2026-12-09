@@ -86,3 +86,4 @@ README.md: bổ sung section "Continuous monitoring daemon (TASK-009)" với con
 
 Tất cả 187 tests pass (93 core + 75 CLI + 13 nexorad). fmt + clippy clean.
 - TASK-009 PR-C review fixes (e3a38f5): ctrlc termination feature (SIGTERM exit 0), chunked 100ms sleep (<2s shutdown), append output file, UDP state prune in scan_connections, README honesty re LRU/1MiB caps, real SIGTERM regression test. 183 tests pass.
+- TASK-009 pre-merge review fixes (fa5c5a5): output file 0600, scan-failure log+retry (no exit), single-write per event. 186 tests pass.
