@@ -45,10 +45,17 @@ use nexora_core::exposure::{
     OwnerPair, SocketEntry, SocketProtocol, MAX_FDS_EXAMINED, MAX_PROCESSES_SCANNED,
     MAX_PROC_NET_LINE_BYTES, MAX_SOCKET_ENTRIES, MAX_SOCKET_TABLE_LINES, SUMMARY_DEFAULT_TOP,
 };
-use nexora_core::{BruteForceCounter, Error, ErrorKind, Result};
+use nexora_core::{
+    ack_message, decode_response, encode_request, parse_block_duration, parse_block_port,
+    parse_block_source, validate_reason, BlockProtocol, BruteForceCounter, Error, ErrorKind,
+    FirewallOp, Request, Result, DEFAULT_BLOCK_DURATION_SECS,
+};
 
 const USAGE: &str = "Usage: nexora-cli [--version|--help|detect-ssh-brute-force --log \
-     <path>|report-host-exposure|report-host-exposure-summary [--top N]]";
+     <path>|report-host-exposure|report-host-exposure-summary [--top N]|block --socket \
+     <path> --source <ipv4> --protocol <tcp|udp> --port <n> [--duration <secs>] [--reason \
+     <text>]|unblock --socket <path> --source <ipv4> --protocol <tcp|udp> --port <n> \
+     [--reason <text>]]";
 
 /// The commands this CLI understands. Binary-private: parsing is
 /// an internal detail, not a public contract.
@@ -59,6 +66,20 @@ enum Command {
     DetectSshBruteForce { log_path: String },
     ReportHostExposure,
     ReportHostExposureSummary { top: Option<String> },
+    Block(BlockArgs),
+    Unblock(BlockArgs),
+}
+
+/// Operator firewall request arguments (TASK-011). Raw spellings
+/// kept verbatim; parsing happens in `firewall_request`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BlockArgs {
+    socket: String,
+    source: String,
+    protocol: String,
+    port: String,
+    duration: Option<String>,
+    reason: Option<String>,
 }
 
 fn main() -> ExitCode {
@@ -103,6 +124,8 @@ fn run(args: &[String]) -> std::result::Result<(), RunFailure> {
         Command::DetectSshBruteForce { log_path } => detect(&log_path)?,
         Command::ReportHostExposure => report_host_exposure()?,
         Command::ReportHostExposureSummary { top } => report_host_exposure_summary(top.as_deref())?,
+        Command::Block(args) => firewall_op(FirewallOp::Apply, &args)?,
+        Command::Unblock(args) => firewall_op(FirewallOp::Remove, &args)?,
     }
     Ok(())
 }
@@ -127,7 +150,132 @@ fn parse(args: &[String]) -> Result<Command> {
                 top: Some(c.clone()),
             })
         }
+        [cmd, rest @ ..] if cmd == "block" || cmd == "unblock" => {
+            let args = parse_block_args(rest)?;
+            Ok(if cmd == "block" {
+                Command::Block(args)
+            } else {
+                Command::Unblock(args)
+            })
+        }
         _ => Err(Error::usage("invalid arguments")),
+    }
+}
+
+/// Parses `block`/`unblock` flag pairs (any order, each at most
+/// once). Required: `--socket`, `--source`, `--protocol`, `--port`.
+/// Optional: `--duration` (1h default on apply), `--reason`.
+fn parse_block_args(rest: &[String]) -> Result<BlockArgs> {
+    let mut out = BlockArgs {
+        socket: String::new(),
+        source: String::new(),
+        protocol: String::new(),
+        port: String::new(),
+        duration: None,
+        reason: None,
+    };
+    let mut seen = [false; 6];
+    let mut i = 0;
+    while i < rest.len() {
+        let flag = rest[i].as_str();
+        let slot = match flag {
+            "--socket" => 0,
+            "--source" => 1,
+            "--protocol" => 2,
+            "--port" => 3,
+            "--duration" => 4,
+            "--reason" => 5,
+            _ => return Err(Error::usage("invalid arguments")),
+        };
+        if seen[slot] || i + 1 >= rest.len() {
+            return Err(Error::usage("invalid arguments"));
+        }
+        seen[slot] = true;
+        let value = rest[i + 1].clone();
+        match slot {
+            0 => out.socket = value,
+            1 => out.source = value,
+            2 => out.protocol = value,
+            3 => out.port = value,
+            4 => out.duration = Some(value),
+            _ => out.reason = Some(value),
+        }
+        i += 2;
+    }
+    if out.socket.is_empty()
+        || out.source.is_empty()
+        || out.protocol.is_empty()
+        || out.port.is_empty()
+    {
+        return Err(Error::usage("invalid arguments"));
+    }
+    Ok(out)
+}
+
+/// Validates operator spellings into one IPC request. Reason is
+/// checked here too so a bad reason never reaches the wire.
+fn firewall_request(op: FirewallOp, args: &BlockArgs) -> Result<Request> {
+    let reason = args.reason.clone().unwrap_or_default();
+    if validate_reason(&reason).is_err() {
+        return Err(Error::usage("invalid reason"));
+    }
+    Ok(Request {
+        op,
+        request_id: 0,
+        source: parse_block_source(&args.source)?,
+        protocol: BlockProtocol::parse(&args.protocol)?,
+        port: parse_block_port(&args.port)?,
+        duration_secs: match &args.duration {
+            Some(d) => parse_block_duration(d)?,
+            None => DEFAULT_BLOCK_DURATION_SECS,
+        },
+        reason,
+    })
+}
+
+/// Sends one firewall request to the daemon over its Unix socket
+/// and prints the fixed ack message. Connection/transport
+/// failure is a generic internal error; the daemon's ack code
+/// never echoes caller input.
+fn firewall_op(op: FirewallOp, args: &BlockArgs) -> Result<()> {
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::net::UnixStream;
+
+    let mut req = firewall_request(op, args)?;
+    req.request_id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let frame = encode_request(&req);
+    let mut stream = UnixStream::connect(&args.socket)
+        .map_err(|_| Error::internal("cannot connect to daemon socket"))?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(15)));
+    stream
+        .write_all(&frame)
+        .map_err(|_| Error::internal("cannot send request"))?;
+    let mut len_buf = [0u8; 4];
+    stream
+        .read_exact(&mut len_buf)
+        .map_err(|_| Error::internal("cannot read response"))?;
+    let total = u32::from_be_bytes(len_buf) as usize;
+    if total == 0 || total > nexora_core::MAX_REQUEST_BYTES {
+        return Err(Error::internal("invalid response"));
+    }
+    let mut resp = vec![0u8; 4 + total];
+    resp[..4].copy_from_slice(&len_buf);
+    stream
+        .read_exact(&mut resp[4..])
+        .map_err(|_| Error::internal("cannot read response"))?;
+    let resp = decode_response(&resp).map_err(|_| Error::internal("invalid response"))?;
+    if resp.request_id != req.request_id {
+        return Err(Error::internal("invalid response"));
+    }
+    println!("{}", ack_message(resp.ack));
+    if resp.ack == nexora_core::ACK_OK {
+        Ok(())
+    } else {
+        Err(Error::usage(ack_message(resp.ack)))
     }
 }
 
@@ -709,6 +857,116 @@ mod tests {
         let err = parse(&["watch".to_string()]).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Usage);
         assert_eq!(err.message(), "invalid arguments");
+    }
+
+    #[test]
+    fn parse_block_accepted_forms() {
+        let v: Vec<String> = [
+            "block",
+            "--socket",
+            "/tmp/s.sock",
+            "--source",
+            "203.0.113.7",
+            "--protocol",
+            "tcp",
+            "--port",
+            "22",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert!(matches!(parse(&v), Ok(Command::Block(_))));
+        let v2: Vec<String> = [
+            "unblock",
+            "--port",
+            "53",
+            "--protocol",
+            "udp",
+            "--source",
+            "198.51.100.9",
+            "--socket",
+            "/tmp/s.sock",
+            "--duration",
+            "120",
+            "--reason",
+            "incident 42",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        match parse(&v2) {
+            Ok(Command::Unblock(args)) => {
+                assert_eq!(args.port, "53");
+                assert_eq!(args.duration.as_deref(), Some("120"));
+                assert_eq!(args.reason.as_deref(), Some("incident 42"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_block_missing_or_unknown_flag_is_usage_error() {
+        for bad in [
+            vec!["block", "--socket", "/tmp/s.sock"],
+            vec!["block", "--bogus", "x"],
+            vec![
+                "block",
+                "--socket",
+                "/tmp/s.sock",
+                "--source",
+                "203.0.113.7",
+                "--protocol",
+                "tcp",
+                "--port",
+                "22",
+                "--port",
+                "23",
+            ],
+            vec!["block"],
+        ] {
+            let v: Vec<String> = bad.iter().map(|s| s.to_string()).collect();
+            let err = parse(&v).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Usage, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn firewall_request_validates_spellings() {
+        let args = BlockArgs {
+            socket: "/tmp/s.sock".into(),
+            source: "203.0.113.7".into(),
+            protocol: "tcp".into(),
+            port: "22".into(),
+            duration: None,
+            reason: Some("brute force".into()),
+        };
+        let req = firewall_request(FirewallOp::Apply, &args).unwrap();
+        assert_eq!(req.duration_secs, DEFAULT_BLOCK_DURATION_SECS);
+        assert_eq!(req.reason, "brute force");
+        for bad in [
+            BlockArgs {
+                source: "example.com".into(),
+                ..args.clone()
+            },
+            BlockArgs {
+                protocol: "icmp".into(),
+                ..args.clone()
+            },
+            BlockArgs {
+                port: "0".into(),
+                ..args.clone()
+            },
+            BlockArgs {
+                duration: Some("30".into()),
+                ..args.clone()
+            },
+            BlockArgs {
+                reason: Some("bad\nreason".into()),
+                ..args.clone()
+            },
+        ] {
+            assert!(firewall_request(FirewallOp::Apply, &bad).is_err());
+        }
     }
 
     #[test]

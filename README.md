@@ -190,6 +190,50 @@ keys (LRU) — forgetful continuation, see spec TASK-010; the per-scan 1 MiB out
 enforced. Known heuristic limitation: if the kernel reuses an inode for the same 5-tuple
 within one scan interval, the delta misses that `opened`/`closed` pair.
 
+## Operator temporary firewall block (TASK-011)
+
+The first protective capability: an **operator-explicit** temporary `nft` block of one
+`(source, protocol, port)` triple. Nothing blocks automatically — scans, rules, and
+detections have no path to the apply operation. Expiry is kernel-enforced (`timeout`
+on the set element), so it needs no living agent. All operations are confined to a
+dedicated table `inet nexora`, chain `nexora_temporary` (priority -10, policy accept),
+and concat set `blocked_pairs`; the default firewall policy is never touched.
+
+Enabled only by administrator config (default off; detection-only mode needs no socket
+and no privilege):
+
+```yaml
+ipc_socket_path: "/run/nexora/ipc.sock"   # unset = channel disabled
+firewall_control_enabled: true            # default false: deny + audit everything
+nft_path: "/usr/sbin/nft"                 # optional, default; PATH never consulted
+```
+
+The daemon holds `CAP_NET_ADMIN` as an ambient/file capability on its dedicated
+account (D13-011; never root, never sudo/setuid). Callers authenticate from the
+kernel (`SO_PEERCRED` at accept) and must be root or a member of the
+`nexora-operators` group; policy is re-checked per request, default-deny. The flow
+is fail-closed (AC13): an intent audit record is written **before** any `nft` exec
+(a failed intent write means zero invocations), lockout sources (own addresses,
+current SSH peers, loopback/link-local/multicast/reserved) are refused, every step
+is read-back verified, and a post-apply audit failure rolls the element back.
+
+```sh
+# Block 203.0.113.7 -> tcp/22 for 1h (default), with audit reason
+cargo run -p nexora-cli -- block --socket /run/nexora/ipc.sock \
+  --source 203.0.113.7 --protocol tcp --port 22 --reason "brute force incident"
+
+# Remove it early (element must exist; --duration 60..86400 on apply only)
+cargo run -p nexora-cli -- unblock --socket /run/nexora/ipc.sock \
+  --source 203.0.113.7 --protocol tcp --port 22 --reason "false positive"
+```
+
+Re-applying an existing triple refreshes its kernel timeout (deliberate, audited).
+Removing a missing element is a clean audited failure. Replies are fixed strings
+(`ok`, `request denied`, `invalid request`, `operation failed`) — never caller input.
+Audit events (`firewall_applied_intent`, `firewall_applied`, `firewall_removed_intent`,
+`firewall_removed`, `firewall_expired`, `firewall_failed`) carry `actor_uid`, source,
+protocol, port, and duration in the JSONL stream. See `docs/spec-task-011.html`.
+
 ## Building
 
 ```sh

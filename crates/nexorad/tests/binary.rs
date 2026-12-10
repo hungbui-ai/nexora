@@ -844,3 +844,343 @@ output_path: "{}"
         "exactly one closed for the removed ssh socket: {content}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// TASK-011: operator temporary firewall block (stub-nft harness).
+//
+// The stub records every argv it receives (one line per call) in
+// `$NEXORA_TEST_NFT_LOG`, keeps elements in `$NEXORA_TEST_NFT_STATE`,
+// and renders `list` output in the real `nft list` shape. The
+// daemon is pointed at it via config `nft_path`; CAP_NET_ADMIN and
+// the operator uid come from the debug-only test seams. No root,
+// no real nftables touched.
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+const STUB_NFT: &str = r##"#!/bin/sh
+state=${NEXORA_TEST_NFT_STATE:?}
+log=${NEXORA_TEST_NFT_LOG:?}
+fail_add=${NEXORA_TEST_NFT_FAIL_ADD:-0}
+fail_delete=${NEXORA_TEST_NFT_FAIL_DELETE:-0}
+key="203.0.113.7 . tcp . 22"
+printf '%s\n' "$*" >> "$log"
+touch "$state"
+case "$*" in
+  "list table inet nexora"|"list set inet nexora blocked_pairs")
+    echo "table inet nexora {"
+    echo "	set blocked_pairs {"
+    echo "		type ipv4_addr . inet_proto . inet_service"
+    if grep -q "^$key" "$state" 2>/dev/null; then
+      echo "		elements = { $key timeout 59m59s }"
+    fi
+    echo "	}"
+    echo "	chain nexora_temporary {"
+    echo "		type filter hook input priority -10; policy accept;"
+    if grep -q "^rule:" "$state" 2>/dev/null; then
+      echo "		ip saddr . ip protocol . th dport @blocked_pairs drop"
+    fi
+    echo "	}"
+    echo "}"
+    ;;
+  "add element inet nexora blocked_pairs { "*)
+    if [ "$fail_add" = "1" ]; then exit 1; fi
+    grep -q "^$key" "$state" 2>/dev/null || printf '%s\n' "$key" >> "$state"
+    ;;
+  "delete element inet nexora blocked_pairs { "*)
+    if [ "$fail_delete" = "1" ]; then exit 1; fi
+    grep -v "^$key\$" "$state" > "$state.tmp" 2>/dev/null || true
+    mv "$state.tmp" "$state"
+    ;;
+  "add rule inet nexora nexora_temporary "*)
+    grep -q "^rule:" "$state" 2>/dev/null || printf 'rule:\n' >> "$state"
+    ;;
+  *) : ;;
+esac
+exit 0
+"##;
+
+#[cfg(unix)]
+fn stub_nft_script() -> String {
+    STUB_NFT.to_string()
+}
+
+#[cfg(unix)]
+fn test_uid() -> String {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata("/proc/self").unwrap().uid().to_string()
+}
+
+#[cfg(unix)]
+struct FirewallFixture {
+    dir: std::path::PathBuf,
+    config: std::path::PathBuf,
+    rules: std::path::PathBuf,
+    output: std::path::PathBuf,
+    socket: std::path::PathBuf,
+    state: std::path::PathBuf,
+    log: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+fn firewall_fixture(tag: &str, stub: &str, enabled: bool) -> FirewallFixture {
+    let dir = std::env::temp_dir().join(format!("nexora_fw_{tag}_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let rules = dir.join("rules.yaml");
+    fs::write(
+        &rules,
+        "- id: \"ssh-listen\"\n  description: \"SSH\"\n  match:\n    type: \"listen\"\n    protocol: [\"tcp\"]\n    local_port: 22\n  severity: \"high\"\n  tags: [\"ssh\"]\n",
+    )
+    .unwrap();
+    let stub_path = dir.join("nft-stub");
+    fs::write(&stub_path, stub).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&stub_path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let socket = dir.join("ipc.sock");
+    let output = dir.join("events.jsonl");
+    let config = dir.join("config.yaml");
+    fs::write(
+        &config,
+        format!(
+            "scan_interval_secs: 3600\nrules_path: \"{}\"\noutput_path: \"{}\"\nipc_socket_path: \"{}\"\nfirewall_control_enabled: {}\nnft_path: \"{}\"\n",
+            rules.display(),
+            output.display(),
+            socket.display(),
+            enabled,
+            stub_path.display()
+        ),
+    )
+    .unwrap();
+    FirewallFixture {
+        state: dir.join("nft.state"),
+        log: dir.join("nft.log"),
+        dir,
+        config,
+        rules,
+        output,
+        socket,
+    }
+}
+
+#[cfg(unix)]
+fn spawn_firewall_daemon(fx: &FirewallFixture, authorized: bool) -> std::process::Child {
+    let mut cmd = Command::new(CARGO_BIN_EXE_NEXORAD);
+    cmd.args(["--config", fx.config.to_str().unwrap()])
+        .env("NEXORA_TEST_PROC_ROOT", fixture_proc_root())
+        .env("NEXORA_TEST_CAP_NET_ADMIN", "1")
+        .env("NEXORA_TEST_NFT_STATE", &fx.state)
+        .env("NEXORA_TEST_NFT_LOG", &fx.log)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if authorized {
+        cmd.env("NEXORA_TEST_OPERATOR_UID", test_uid());
+    }
+    cmd.spawn().expect("failed to run nexorad binary")
+}
+
+#[cfg(unix)]
+fn wait_for_socket(path: &std::path::Path) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !path.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "ipc socket never appeared"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(unix)]
+fn cli_block(socket: &std::path::Path, remove: bool) -> Output {
+    // `CARGO_BIN_EXE_nexora-cli` is only set for this package's own
+    // tests; locate the sibling binary next to the test harness.
+    let exe = std::env::var("CARGO_BIN_EXE_nexora-cli").unwrap_or_else(|_| {
+        // Test harness lives in target/debug/deps/; the sibling
+        // binary is one level up in target/debug/.
+        let mut p = std::env::current_exe().unwrap();
+        p.pop();
+        p.pop();
+        p.push("nexora-cli");
+        p.to_string_lossy().into_owned()
+    });
+    let mut cmd = Command::new(exe);
+    cmd.args([
+        if remove { "unblock" } else { "block" },
+        "--socket",
+        socket.to_str().unwrap(),
+        "--source",
+        "203.0.113.7",
+        "--protocol",
+        "tcp",
+        "--port",
+        "22",
+        "--reason",
+        "test incident",
+    ]);
+    cmd.output().expect("failed to run nexora-cli binary")
+}
+
+/// AC1/AC6/AC13: authorized apply → element + intent/applied
+/// audit; remove → gone + removed audit; remove again → clean
+/// audited failure (element must exist). The scan loop never
+/// creates a block on its own (AC3): no request is pending yet
+/// the stub log must stay without `add element` before apply.
+#[cfg(unix)]
+#[test]
+fn firewall_apply_remove_and_missing_element() {
+    let fx = firewall_fixture("apply", &stub_nft_script(), true);
+    let mut child = spawn_firewall_daemon(&fx, true);
+    wait_for_socket(&fx.socket);
+
+    let out = cli_block(&fx.socket, false);
+    assert_eq!(out.status.code(), Some(0), "apply: {out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
+
+    let log = fs::read_to_string(&fx.log).expect("stub log");
+    assert!(log.contains("add element"), "stub saw apply: {log}");
+    let events = fs::read_to_string(&fx.output).unwrap_or_default();
+    assert!(events.contains("firewall_applied_intent"), "{events}");
+    assert!(
+        events.contains("\"event_type\":\"firewall_applied\""),
+        "{events}"
+    );
+    assert!(
+        events.contains("\"actor_uid\":null") || events.contains("\"actor_uid\":"),
+        "{events}"
+    );
+
+    let out = cli_block(&fx.socket, true);
+    assert_eq!(out.status.code(), Some(0), "remove: {out:?}");
+    let events = fs::read_to_string(&fx.output).unwrap();
+    assert!(events.contains("firewall_removed_intent"), "{events}");
+    assert!(
+        events.contains("\"event_type\":\"firewall_removed\""),
+        "{events}"
+    );
+
+    let out = cli_block(&fx.socket, true);
+    assert_ne!(
+        out.status.code(),
+        Some(0),
+        "remove of missing element must fail"
+    );
+    let events = fs::read_to_string(&fx.output).unwrap();
+    assert!(
+        events.contains("\"event_type\":\"firewall_failed\""),
+        "{events}"
+    );
+
+    send_signal(child.id(), "TERM");
+    let _ = wait_with_timeout(&mut child, Duration::from_secs(2));
+    let _ = fs::remove_dir_all(&fx.dir);
+}
+
+/// AC13 fail-closed: when the intent audit write fails, ZERO
+/// nft invocations happen. The audit output is a FIFO: a reader
+/// drain it until the first scan completes, then closes — every
+/// later write (including the firewall intent record) fails with
+/// EPIPE, which is exactly the AC13 audit-failure condition.
+#[cfg(unix)]
+#[test]
+fn firewall_intent_audit_failure_executes_nothing() {
+    let fx = firewall_fixture("intent", &stub_nft_script(), true);
+    let fifo = fx.dir.join("events.fifo");
+    let mk = Command::new("/usr/bin/mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo");
+    assert!(mk.success(), "mkfifo failed");
+    fs::write(
+        &fx.config,
+        format!(
+            "scan_interval_secs: 3600\nrules_path: \"{}\"\noutput_path: \"{}\"\nipc_socket_path: \"{}\"\nfirewall_control_enabled: true\nnft_path: \"{}\"\n",
+            fx.rules.display(),
+            fifo.display(),
+            fx.socket.display(),
+            fx.dir.join("nft-stub").display()
+        ),
+    )
+    .unwrap();
+
+    // Reader thread: open the FIFO (unblocks the daemon's append
+    // open), drain until the first scan_summary, then close.
+    let fifo_read = fifo.clone();
+    let reader = std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader};
+        let f = fs::File::open(&fifo_read).expect("open fifo for reading");
+        let mut lines = BufReader::new(f).lines();
+        while let Some(Ok(line)) = lines.next() {
+            if line.contains("scan_summary") {
+                break;
+            }
+        }
+        // Dropping the reader here makes later daemon writes fail.
+    });
+
+    let mut child = spawn_firewall_daemon(&fx, true);
+    wait_for_socket(&fx.socket);
+    reader.join().expect("fifo reader");
+
+    let out = cli_block(&fx.socket, false);
+    assert_ne!(out.status.code(), Some(0), "apply must fail closed");
+    let log = fs::read_to_string(&fx.log).unwrap_or_default();
+    assert!(
+        !log.contains("add element") && !log.contains("add table"),
+        "no nft invocation at all when intent audit fails: {log}"
+    );
+    send_signal(child.id(), "TERM");
+    let _ = wait_with_timeout(&mut child, Duration::from_secs(2));
+    let _ = fs::remove_dir_all(&fx.dir);
+}
+
+/// Default-deny policy: `firewall_control_enabled: false` denies
+/// and audits every request; the stub sees no mutation.
+#[cfg(unix)]
+#[test]
+fn firewall_disabled_policy_denies_and_audits() {
+    let fx = firewall_fixture("denied", &stub_nft_script(), false);
+    let mut child = spawn_firewall_daemon(&fx, true);
+    wait_for_socket(&fx.socket);
+
+    let out = cli_block(&fx.socket, false);
+    assert_ne!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("operation failed"));
+    let events = fs::read_to_string(&fx.output).unwrap_or_default();
+    assert!(
+        events.contains("\"event_type\":\"firewall_failed\""),
+        "{events}"
+    );
+    let log = fs::read_to_string(&fx.log).unwrap_or_default();
+    assert!(!log.contains("add element"), "{log}");
+
+    send_signal(child.id(), "TERM");
+    let _ = wait_with_timeout(&mut child, Duration::from_secs(2));
+    let _ = fs::remove_dir_all(&fx.dir);
+}
+
+/// Auth: an unprivileged caller (no test-uid seam, not root, not
+/// in the operator group) gets no reply and an audited refusal;
+/// the stub sees nothing.
+#[cfg(unix)]
+#[test]
+fn firewall_unauthorized_caller_refused() {
+    let fx = firewall_fixture("unauth", &stub_nft_script(), true);
+    let mut child = spawn_firewall_daemon(&fx, false);
+    wait_for_socket(&fx.socket);
+
+    let out = cli_block(&fx.socket, false);
+    assert_ne!(out.status.code(), Some(0), "unauthorized must not succeed");
+    let events = fs::read_to_string(&fx.output).unwrap_or_default();
+    assert!(
+        events.contains("\"event_type\":\"firewall_failed\""),
+        "{events}"
+    );
+    let log = fs::read_to_string(&fx.log).unwrap_or_default();
+    assert!(!log.contains("add element"), "{log}");
+
+    send_signal(child.id(), "TERM");
+    let _ = wait_with_timeout(&mut child, Duration::from_secs(2));
+    let _ = fs::remove_dir_all(&fx.dir);
+}

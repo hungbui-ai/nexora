@@ -1,18 +1,31 @@
-TASK-009 (Continuous Monitoring Daemon + Outbound Exposure + Policy Alerts) — PR-A merged.
+TASK-009 (Continuous Monitoring Daemon + Outbound Exposure + Policy Alerts) — completed, merged via PR #10 (main @ ae5a272).
 
-Core (nexora-core/src/monitor.rs):
+PR-A (#8) Core (nexora-core/src/monitor.rs):
 - ConnectionEntry: LISTEN + ESTABLISHED TCP + active UDP (tx/rx delta heuristic)
-- Owner resolution: shared scan_owners() from exposure.rs (deduped)
+- Owner resolution: shared scan_owners() from exposure.rs (deduped); exported scan_connections
 - PolicyEngine: rules DSL (YAML), match listen/outbound, severity mapping
 - JsonlEvent + JsonlContext: structured output for SIEM (timestamp ISO 8601)
 - Config: DaemonConfig, PolicyRule, ScanInterval (10s–3600s)
-- 93 unit tests (config validation, YAML parsing, policy matching, iso8601, scan_owners)
+
+PR-B (#9) Daemon (nexorad): config/rules loading.
+
+PR-C/PR-D (#10) Daemon loop + integration:
+- run_daemon_loop: periodic scan_connections() -> PolicyEngine.evaluate() -> JSONL stdout/file
+- SIGTERM/SIGINT graceful shutdown via ctrlc "termination" feature; chunked sleep (100ms) checks shutdown so exit <2s even at interval=3600s
+- Output file: append mode (no truncate), created mode 0600 on unix
+- prev_udp_state pruned each scan (retain inodes present in current scan)
+- Scan failure /proc transient: log "error: scan failed:" to stderr, retry next cycle — no exit
+- Single write per event; stdout flushed, file unbuffered
+- Test seam NEXORA_TEST_PROC_ROOT (debug-only)
+- Removed dead MAX_CONNECTIONS_WINDOW; README caps claim corrected (no LRU/1MiB enforce yet)
+
+Tests: 186 workspace pass (94 core incl. UDP prune test, 12 nexorad incl. SIGTERM exit-0 / append-preserves-history / mode-0600 / scan-failure-no-exit). fmt + clippy -D warnings clean. CI linux pass.
+
+Repo hygiene: all task branches deleted local+remote; only main remains. Git local config: user.email=karotavh@gmail.com, user.name=hungbui-ai — required for all future commits/PRs.
 
 CLI (nexora-cli): Reuses scan_owners from core. TASK-007/008 unchanged.
 
-Daemon (nexorad): PR-B merged — config/rules loading, signal handling (SIGTERM), periodic scan loop, JSONL output to stdout/file, prev_udp_state prune on each scan.
-
-All 174 workspace tests pass. fmt + clippy clean. CI linux pass.
+Next: TASK-010 (new feature).
 
 ---
 
@@ -88,3 +101,17 @@ Tất cả 187 tests pass (93 core + 75 CLI + 13 nexorad). fmt + clippy clean.
 - TASK-009 PR-C review fixes (e3a38f5): ctrlc termination feature (SIGTERM exit 0), chunked 100ms sleep (<2s shutdown), append output file, UDP state prune in scan_connections, README honesty re LRU/1MiB caps, real SIGTERM regression test. 183 tests pass.
 - TASK-009 pre-merge review fixes (fa5c5a5): output file 0600, scan-failure log+retry (no exit), single-write per event. 186 tests pass.
 - TASK-009 merged via PR #10 (3515dac). Daemon loop complete: signal handling, append/0600 output, UDP prune, scan-failure resilience. 186 tests pass.
+- TASK-010 spec drafted (docs/spec-task-010.html): connection delta events (opened/closed, dedup policy_match) + enforce LRU 10k window & 1MiB/scan output cap nợ từ TASK-009; chờ chốt Q1–Q4.
+- TASK-010 spec Q1–Q4 chốt (2026-12-09): Q1 phân loại theo loại rule (evaluate() cũ nguyên vẹn), Q2 có scan_summary additive, Q3 bỏ phần còn lại khi chạm cap, Q4 chấp nhận heuristic inode.
+- TASK-010 PR-A (core): ConnectionTracker/Delta/MAX_TRACKED_CONNECTIONS trong monitor.rs + re-export lib.rs + Ord cho SocketProtocol (exposure.rs). 4 unit tests (baseline, sorted opened, silent evict, Q4 inode heuristic). CI gate 4/4 xanh (190 tests).
+- TASK-010 PR-B (daemon): tracker nối vào nexorad loop; emit closed->opened->policy_match->scan_summary; Q1 partition qua evaluate_subset+is_counting_rule (evaluate cũ nguyên vẹn); output cap 1MiB/scan (drop remainder + warning); scan_connections resolve owner cho outbound TCP. 2 integration test 2-scan mới; 192 tests pass, CI gate 4/4 xanh.
+- TASK-010 PR-C (docs): README cập nhật delta events + scan_summary + LRU/cap enforced + heuristic inode; bỏ ponytail note TASK-009. CI yaml giữ nguyên. Gate 4/4 xanh (192 tests).
+- TASK-010 post-review fix: MAX_SCAN_OUTPUT_BYTES exported (renamed from MAX_REPORT_BYTES to avoid exposure.rs conflict), is_empty_context + skip_serializing_if on JsonlEvent.context saves ~200B/scan. CI 4/4 xanh (192 tests).
+- TASK-010 MERGED: PR #11 squash-merged as 42acd89. Connection delta events (opened/closed/summary), LRU 10k window, 1MiB/scan output cap, Q1 rule partition, Q4 inode heuristic documented. 192 tests pass, CI 4/4 green.
+- ROADMAP SYNC: nexora-roadmap PR #29 (docs/task-007-010-completion-sync, 19284b8) — TASK-007 completed + TASK-008/009/010 added (11 tasks all completed), STATUS.md verified 2026-12-10, project.yaml current_task=TASK-010. Brain validator 24/24 pass. Awaiting merge.
+- ROADMAP SYNC MERGED: nexora-roadmap PR #29 squash-merge 9c69bb2. Brain matches code (11/11 tasks completed, current_task=TASK-010); validator 24/24 pass on merged main. Next required step per M2 Option A: choose ≥1 protective capability (leading candidate: approved temporary firewall).
+- PROGRESS CHECK 2026-12-10: nexora HEAD 42acd89 (TASK-010 merged PR #11), tests 192 pass (22+53+98+5+14), roadmap 9c69bb2 validator 24/24, 11/11 tasks completed (M0/M1 completed, M2 planned — protective capability still missing per Option A). Stale: roadmap PR #28 open duplicates merged #29. Next: select temporary operator-approved firewall as TASK-011 candidate (spec/gates first, no impl yet).
+- TASK-011 SPEC: nexora-roadmap PR #30 (docs/task-011-protective-firewall-spec, 8730ac3) — first protective capability (operator-explicit temporary nft block, kernel timeout, lockout prevention, JSONL audit; no auto-block). Status proposed; impl gated by AC15 re-validation + owner authorisation. Brain validator 24/24. Also closed stale roadmap PR #28 (superseded by #29) and pruned merged task/010 branch ref.
+- TASK-011 SPEC MERGED: nexora-roadmap PR #30 squash-merge 5432a3a. TASK-011 remains proposed (gated: AC15 re-validation, privilege/audit decisions, owner authorisation before any nexora code). Brain validator 24/24 on merged main. Implementation deferred to a later session.
+- TASK-011 SPEC REVIEW FIXES: nexora-roadmap PR #31 (docs/task-011-spec-review-fixes, 84befab) — set-element timeout (concat ipv4/proto/port, verified vs nftables 1.1.6 in netns), privilege deferred to D13/AC15 (no euid-0 CLI), SSH peer from /proc/net, fail-closed audit AC13, injected nft path + 10s exec timeout. Validator 24/24. Status stays proposed.
+- TASK-011 (Operator Temporary Firewall Block) implemented on branch task/011-operator-temporary-firewall-block: nexora-core firewall.rs (pure validation/nft argv/read-back) + ipc.rs (hand-written length-framed codec, fixed acks); nexorad ipc.rs (SO_PEERCRED auth via single getsockopt FFI, CAP_NET_ADMIN bit 12 check, fail-closed intent-audit flow AC13, 10s exec timeout, startup reap of expired residue); CLI block/unblock. Debug-only test seams NEXORA_TEST_CAP_NET_ADMIN / NEXORA_TEST_OPERATOR_UID (pattern of NEXORA_TEST_PROC_ROOT). 225 tests pass (192 baseline + 33), fmt/clippy/build clean. Stub-nft integration: apply/remove/missing, disabled-policy deny, unauthorized refuse, intent-failure zero-exec via FIFO reader close. README section + docs/spec-task-011.html. Brain gate PR #33 (AC15/D13/D11/PD-7) still OPEN — must merge before this code PR.

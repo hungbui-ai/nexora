@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spec — TASK-011: Operator Temporary Firewall Block</title>
+<style>
+  :root { --ink:#111; --mute:#555; --accent:#0055aa; --bg:#f7f8fa; --line:#ddd; }
+  body { font-family: system-ui, -apple-system, sans-serif; color: var(--ink);
+         background: var(--bg); max-width: 760px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
+  h1 { font-size: 1.5rem; border-bottom: 2px solid var(--accent); padding-bottom: .4rem; }
+  h2 { font-size: 1.15rem; color: var(--accent); margin-top: 1.6rem; }
+  code, pre { background: #eee; border-radius: 4px; }
+  code { padding: 1px 4px; font-size: .92em; }
+  pre  { padding: .8rem 1rem; overflow-x: auto; font-size: .85rem; }
+  table { border-collapse: collapse; width: 100%; font-size: .9rem; }
+  th, td { border: 1px solid var(--line); padding: .4rem .6rem; text-align: left; }
+  th { background: #eef; }
+  ul { padding-left: 1.2rem; }
+  .box { border: 1px solid var(--line); border-left: 4px solid var(--accent);
+         background: #fff; padding: .8rem 1rem; margin: 1rem 0; border-radius: 4px; }
+  .warn { border-left-color: #ff9800; }
+  .done { border-left-color: #4caf50; }
+</style>
+</head>
+<body>
+<h1>TASK-011 — Operator Temporary Firewall Block</h1>
+<p><strong>Branch:</strong> <code>task/011-operator-temporary-firewall-block</code><br>
+<strong>Depends on:</strong> TASK-010 (merged, PR #11 <code>42acd89</code>); Brain gate D13/D11/PD-7 (nexora-roadmap PR #33)<br>
+<strong>Status:</strong> Implemented — 225 tests pass (192 baseline + 33 mới), fmt/clippy/build clean. Chờ Brain PR #33 merge trước khi PR code được merge.</p>
+
+<div class="box">
+<strong>One-liner:</strong> Capability bảo vệ đầu tiên của Nexora — block tạm thời <em>rõ ràng do operator ra lệnh</em>
+một triple <code>(source, protocol, port)</code> qua <code>nft</code>, hết hạn tự động nhờ kernel timeout,
+có audit JSONL fail-closed. Không tự động block: scan/rules/detection không có đường nào tới apply.
+</div>
+
+<h2>Problem</h2>
+<ul>
+  <li><b>Chỉ thấy, không chặn được:</b> TASK-005/007/008/009/010 toàn read-only. Operator thấy brute-force
+      nhưng phải tự gõ <code>nft</code> thủ công — dễ sai, không audit nhất quán, không có chống lockout.</li>
+  <li><b>Mode bảo vệ phải an toàn hơn mode phát hiện:</b> một lệnh block sai có thể tự khóa SSH của operator.
+      Cần quyền tối thiểu, auth từ kernel, lockout guard, và audit không thể bỏ qua.</li>
+</ul>
+
+<h2>Goals</h2>
+<ol>
+  <li>Operator (root hoặc group <code>nexora-operators</code>) block/gỡ một triple IPv4 qua CLI →
+      daemon qua Unix socket IPC → <code>nft</code> (argv vector, không shell, không PATH).</li>
+  <li>Block hết hạn tự động: kernel element <code>timeout</code> 60–86400s (mặc định 3600s), không cần agent sống.</li>
+  <li>Fail-closed audit (AC13): intent record ghi trước mọi exec; intent fail = 0 lần gọi nft;
+      post-apply audit fail = rollback element.</li>
+  <li>Lockout prevention: từ chối source thuộc own-address, SSH peer đang ESTABLISHED, loopback,
+      link-local, multicast, reserved/broadcast.</li>
+  <li>Read-back verify sau apply/remove; mọi refusal/failure đều audit.</li>
+</ol>
+
+<h2>Non-goals</h2>
+<ul>
+  <li>Không auto-block từ detection/scan (AC3) — chỉ lệnh operator trực tiếp.</li>
+  <li>Không đụng default firewall policy: chỉ table <code>inet nexora</code>, chain <code>nexora_temporary</code>
+      (priority −10, policy accept), set concat <code>blocked_pairs</code>.</li>
+  <li>Không IPv6, không CIDR/range, không multi-element trong một request.</li>
+  <li>Không dependency mới: codec IPC viết tay (std-only), một FFI <code>getsockopt(SO_PEERCRED)</code> duy nhất.</li>
+</ul>
+
+<h2>Architecture</h2>
+<ul>
+  <li><b><code>nexora-core::firewall</code></b> (pure): <code>BlockRequest</code>, <code>BlockProtocol</code> (tcp=6/udp=17),
+      <code>validate_block</code> + <code>LockoutContext</code>, argv builders (ensure table/chain/set/rule,
+      add/delete element, list), parser read-back (<code>parse_listed_elements</code>, <code>listed_contains[_triple]</code>,
+      <code>table_has_enforcement_rule</code>, <code>parse_own_ipv4_addrs</code> từ fib_trie).</li>
+  <li><b><code>nexora-core::ipc</code></b> (pure codec): frame 4-byte BE length + header
+      (<code>NXRA</code>, version 1, op id, request id) + body (source, proto, port, duration, reason).
+      Ack cố định: <code>ok</code>/<code>request denied</code>/<code>invalid request</code>/<code>operation failed</code>.
+      Reason ≤256 ký tự printable (chặn control/U+2028/U+2029).</li>
+  <li><b><code>nexorad::ipc</code></b>: thread riêng, chỉ bật khi config có <code>ipc_socket_path</code>.
+      Auth <code>SO_PEERCRED</code> tại accept (trước khi đọc byte nào), group từ <code>/etc/group</code> +
+      <code>Groups:</code> của <code>/proc/&lt;pid&gt;/status</code>. CAP_NET_ADMIN từ <code>CapEff</code> (bit 12).
+      Policy <code>firewall_control_enabled</code> mặc định false → deny + audit.
+      Exec timeout 10s/lệnh, output cap 1 MiB, element cap 10,000. Scan loop không gọi vào module này (AC3).</li>
+  <li><b><code>nexora-cli block|unblock</code></b>: validate spelling ở client (source/port/duration/protocol/reason),
+      gửi frame, in ack cố định, exit code theo ack.</li>
+</ul>
+
+<h2>Fail-closed flow (AC13)</h2>
+<ol>
+  <li>Audit intent (<code>firewall_applied_intent</code>/<code>firewall_removed_intent</code>) — fail → <code>operation failed</code>, 0 exec.</li>
+  <li>Precheck: capability + policy + lockout validation + nft tồn tại — fail → audit <code>firewall_failed</code>.</li>
+  <li>Ensure structure (rule chỉ thêm khi read-back vắng mặt — <code>add rule</code> không idempotent,
+      đã kiểm chứng trên nftables 1.1.6 trong netns) → mutate → read-back verify.</li>
+  <li>Audit outcome (<code>firewall_applied</code>/<code>firewall_removed</code>) — fail sau apply → rollback (delete element) + audit fail.</li>
+</ol>
+
+<h2>Semantics</h2>
+<ul>
+  <li>Re-apply cùng triple đã có = refresh timeout (có chủ đích, có audit; AC6). <code>add element</code> idempotent.</li>
+  <li>Remove phần tử không tồn tại = failure sạch có audit (AC6) — daemon read-back trước khi delete.</li>
+  <li>Element hết timeout: kernel tự inert; daemon reap residue lúc khởi động IPC + audit <code>firewall_expired</code>.</li>
+  <li>Duration bị range-check cả trên <code>unblock</code> (wire format không phân biệt) — CLI luôn gửi hợp lệ.</li>
+  <li>Reply không bao giờ echo dữ liệu caller; unauthorized caller bị đóng kết nối không reply (IPC §7) + audit.</li>
+</ul>
+
+<h2>Decisions</h2>
+<ul>
+  <li><b>D13-011:</b> daemon giữ <code>CAP_NET_ADMIN</code> ambient/file-cap trên dedicated account — không root,
+      không sudo/setuid. Detection-only không cần quyền.</li>
+  <li><b>D11:</b> chấp nhận EXC-AUDIT-2-1 tới 2027-05-22 (ghi trong Brain AC15 record).</li>
+  <li><b>PD-7:</b> audit = JSONL append-only sẵn có (0600, append mode), không DB/hash-chain — lý do trong record.</li>
+  <li><b>Test seams (debug-only, pattern kế thừa <code>NEXORA_TEST_PROC_ROOT</code>):</b>
+      <code>NEXORA_TEST_CAP_NET_ADMIN=1</code>, <code>NEXORA_TEST_OPERATOR_UID=&lt;uid&gt;</code> + stub-nft qua config
+      <code>nft_path</code> — compile-out ở release, không flag CLI.</li>
+</ul>
+
+<h2>Verification</h2>
+<ul>
+  <li>Unit: firewall validation/argv/parsers, IPC codec round-trip + rejection matrix, reason rules,
+      daemon auth/cap parsing, CLI parse (block/unblock) — 119 core + 25 CLI + 10 nexorad.</li>
+  <li>Integration (stub-nft, không root): apply→audit+element, remove, remove-missing fail,
+      disabled-policy deny, unauthorized refuse, intent-audit-fail qua FIFO đóng reader → 0 invocation (AC13).</li>
+  <li>Gates: <code>cargo fmt/clippy -D warnings/test/build</code> đều exit 0 (225 tests).</li>
+</ul>
+
+</body>
+</html>
