@@ -296,7 +296,7 @@ fn ensure_structure(nft_path: &Path) -> Result<(), ()> {
     run_nft(nft_path, &ensure_table_argv())?;
     run_nft(nft_path, &ensure_chain_argv())?;
     run_nft(nft_path, &ensure_set_argv())?;
-    let table = run_nft(nft_path, &list_table_argv()).unwrap_or_default();
+    let table = run_nft(nft_path, &list_table_argv())?;
     if !table_has_enforcement_rule(&table) {
         run_nft(nft_path, &ensure_rule_argv())?;
     }

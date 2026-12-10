@@ -994,16 +994,41 @@ fn wait_for_socket(path: &std::path::Path) {
 
 #[cfg(unix)]
 fn cli_block(socket: &std::path::Path, remove: bool) -> Output {
-    // `CARGO_BIN_EXE_nexora-cli` is only set for this package's own
-    // tests; locate the sibling binary next to the test harness.
+    // `CARGO_BIN_EXE_nexora-cli` only set in nexora-cli's own tests.
+    // `cargo test -p nexorad` doesn't build sibling binaries, so
+    // build on demand when missing (CI runs workspace test after
+    // fmt/clippy, same race). Cargo lock serializes concurrent builds.
     let exe = std::env::var("CARGO_BIN_EXE_nexora-cli").unwrap_or_else(|_| {
-        // Test harness lives in target/debug/deps/; the sibling
-        // binary is one level up in target/debug/.
         let mut p = std::env::current_exe().unwrap();
-        p.pop();
-        p.pop();
-        p.push("nexora-cli");
-        p.to_string_lossy().into_owned()
+        let cand;
+        loop {
+            p.pop();
+            if p.ends_with("target") {
+                cand = p.join("debug").join("nexora-cli");
+                break;
+            }
+            if p.as_os_str().is_empty() {
+                cand = std::path::PathBuf::from("target/debug/nexora-cli");
+                break;
+            }
+        }
+        if !cand.is_file() {
+            // Find manifest dir (workspace root) by walking up from cwd/exe.
+            let mut root = std::env::current_dir().unwrap_or_default();
+            for _ in 0..6 {
+                if root.join("Cargo.toml").is_file() && root.join("crates/nexora-cli").is_dir() {
+                    break;
+                }
+                if !root.pop() {
+                    break;
+                }
+            }
+            let _ = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+                .args(["build", "-p", "nexora-cli"])
+                .current_dir(&root)
+                .status();
+        }
+        cand.to_string_lossy().into_owned()
     });
     let mut cmd = Command::new(exe);
     cmd.args([
