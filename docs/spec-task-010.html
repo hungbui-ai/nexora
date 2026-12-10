@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spec — TASK-010: Connection Delta Events + Window/Cap Enforcement</title>
+<style>
+  :root { --ink:#111; --mute:#555; --accent:#0055aa; --bg:#f7f8fa; --line:#ddd; }
+  body { font-family: system-ui, -apple-system, sans-serif; color: var(--ink);
+         background: var(--bg); max-width: 760px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
+  h1 { font-size: 1.5rem; border-bottom: 2px solid var(--accent); padding-bottom: .4rem; }
+  h2 { font-size: 1.15rem; color: var(--accent); margin-top: 1.6rem; }
+  code, pre { background: #eee; border-radius: 4px; }
+  code { padding: 1px 4px; font-size: .92em; }
+  pre  { padding: .8rem 1rem; overflow-x: auto; font-size: .85rem; }
+  table { border-collapse: collapse; width: 100%; font-size: .9rem; }
+  th, td { border: 1px solid var(--line); padding: .4rem .6rem; text-align: left; }
+  th { background: #eef; }
+  ul { padding-left: 1.2rem; }
+  .box { border: 1px solid var(--line); border-left: 4px solid var(--accent);
+         background: #fff; padding: .8rem 1rem; margin: 1rem 0; border-radius: 4px; }
+  .warn { border-left-color: #ff9800; }
+  .done { border-left-color: #4caf50; }
+</style>
+</head>
+<body>
+<h1>TASK-010 — Connection Delta Events + Window/Cap Enforcement</h1>
+<p><strong>Branch:</strong> <code>task/010-connection-delta-events</code><br>
+<strong>Depends on:</strong> TASK-009 (merged, PR #10 <code>3515dac</code>) · TASK-007 caps<br>
+<strong>Status:</strong> Draft — Q1–Q4 đã chốt theo phương án an toàn/dễ sửa nhất (2026-12-09), chờ review trước khi code</p>
+
+<div class="box">
+<strong>One-liner:</strong> <code>nexorad</code> phát delta events (<code>connection_opened</code>/<code>connection_closed</code>)
+thay vì lặp lại <code>policy_match</code> mỗi vòng cho cùng socket, đồng thời enforce hai cap TASK-009 còn nợ:
+LRU window 10,000 connections và per-scan output 1 MiB. Std-only, không thêm dependency.
+</div>
+
+<h2>Problem</h2>
+<ul>
+  <li><b>Trùng lặp mỗi scan:</b> <code>PolicyEngine::evaluate()</code> khớp vô trạng thái — một listener tồn tại
+      1 giờ với interval 30s sinh 120 <code>policy_match</code> giống hệt nhau. SIEM nhận nhiễu, khó trả lời
+      "socket này xuất hiện lúc nào / biến mất lúc nào".</li>
+  <li><b>Nợ spec TASK-009 (ponytail đã ghi nhận):</b> LRU window 10,000 và per-scan output cap 1 MiB được
+      hứa trong spec nhưng chưa enforce (<code>crates/nexora-core/src/monitor.rs:18</code>, README honesty note).
+      Hiện chỉ có caps của TASK-007 bound mỗi scan — đủ chặn OOM trong 1 vòng, nhưng cửa sổ theo dõi
+      liên-scan (delta tracker) vẫn cần trần riêng để không phình vô hạn nếu nâng caps sau này.</li>
+  <li><b>Không có tín hiệu sinh/tử:</b> socket đóng không để lại dấu vết trong JSONL; analyst phải diff thủ công
+      giữa các scan.</li>
+</ul>
+
+<h2>Goals</h2>
+<ol>
+  <li><b>Delta events:</b> mỗi scan so với trạng thái nhớ của scan trước:
+    <ul>
+      <li>Socket mới xuất hiện → <code>connection_opened</code> event (kèm owner/exposure như <code>policy_match</code> hiện tại)</li>
+      <li>Socket biến mất → <code>connection_closed</code> event (context = snapshot lần cuối nhìn thấy)</li>
+      <li>Socket còn nguyên → <b>không emit</b> (đây là thay đổi hành vi chính: hết trùng lặp)</li>
+    </ul>
+  </li>
+  <li><b>Policy match theo delta:</b> <code>policy_match</code> chỉ emit khi connection <code>opened</code>, trừ rule outbound
+      dạng đếm vẫn đánh giá trên toàn bộ tập hiện tại của scan (chốt Q1, §Semantics).</li>
+  <li><b>Enforce LRU window:</b> tracker giữ tối đa 10,000 connection keys; vượt thì evict entry cũ nhất (theo <code>last_seen</code>).
+      Entry bị evict coi như đã đóng thầm lặng — <b>không</b> emit <code>closed</code> (chống bão event khi evict hàng loạt).</li>
+  <li><b>Enforce output cap:</b> tổng bytes JSONL của một scan ≤ 1 MiB (<code>MAX_REPORT_BYTES</code> hiện có). Vượt → dừng emit
+      phần còn lại của scan đó, ghi <code>warning: scan output truncated</code> ra stderr 1 lần. Events đã ghi trước khi chạm cap được giữ nguyên (prefix, không cắt nửa dòng).</li>
+  <li><b>Backward-compatible tối đa:</b> thêm <code>event_type</code> mới, không đổi schema fields hiện có của <code>policy_match</code>;
+      <code>scan_summary</code> được emit mỗi scan (chốt Q2) bằng cách thêm 1 field additive <code>summary</code> vào <code>JsonlEvent</code> —
+      không đổi cấu trúc <code>context</code> hiện có (consumer cũ bỏ qua field lạ).</li>
+</ol>
+
+<h2>Non-goals</h2>
+<ul>
+  <li>Không persistence qua restart (state in-memory, restart = baseline mới — kế thừa quyết định Q4 của TASK-009)</li>
+  <li>Không thay đổi Rules DSL, không thêm tiêu chí match mới</li>
+  <li>Không thay đổi hành vi CLI TASK-005/007/008; không đụng <code>scan_connections</code> signature nếu tránh được</li>
+  <li>Không external dependency mới; không eBPF, không privilege</li>
+  <li>Không config reload/UI mới (riêng <code>scan_summary</code> heartbeat đã chốt ở Q2 — không tính là mở rộng này)</li>
+</ul>
+
+<h2>Semantics (normative)</h2>
+<h3>Connection key</h3>
+<p>
+Định danh một connection xuyên các scan là tuple:
+<code>(protocol, local_addr, local_port, remote_addr, remote_port, inode)</code>.
+Inode là phần tử bắt buộc: inode được kernel tái sử dụng cho socket khác sau khi socket cũ đóng —
+thiếu inode, tracker sẽ lẫn hai connection khác nhau thành một.
+</p>
+<h3>Delta rule</h3>
+<table>
+  <tr><th>Tình huống</th><th>Event</th></tr>
+  <tr><td>Key xuất hiện ở scan N, không có ở N−1 (hoặc scan đầu tiên)</td><td><code>connection_opened</code></td></tr>
+  <tr><td>Key có ở N−1, vắng ở N, chưa bị evict</td><td><code>connection_closed</code> (context snapshot cũ nhất gần nhất)</td></tr>
+  <tr><td>Key có ở cả N−1 và N</td><td>không emit delta; cập nhật <code>last_seen</code></td></tr>
+  <tr><td>Key bị evict do LRU</td><td>không emit gì; lần xuất hiện lại tiếp theo tính như <code>opened</code> mới</td></tr>
+  <tr><td>Owner (pid/comm) của cùng inode đổi giữa hai scan</td><td>không emit delta mới (key không đổi); <code>policy_match</code> không re-emit (chốt Q1)</td></tr>
+</table>
+<p>
+Thứ tự emit trong một scan (deterministic): mọi <code>closed</code> trước (theo key tăng dần), rồi mọi
+<code>opened</code> (theo key tăng dần), rồi <code>policy_match</code> cho các <code>opened</code> (theo rule order rồi key),
+cuối cùng <code>scan_summary</code>. Thứ tự theo key đảm bảo test fixture assert được exact sequence.
+</p>
+<h3>Policy match với delta</h3>
+<p>
+<code>PolicyEngine::evaluate()</code> hiện tại là pure function trên danh sách connections — giữ nguyên cho rule outbound
+đếm theo window (<code>min_connections</code>/<code>window_seconds</code>): các rule này bản chất cần toàn bộ tập hiện tại
+để đếm, và việc lặp lại cảnh báo beacon mỗi scan là hành vi có chủ đích khác với match listen tĩnh.
+Thay đổi nằm ở tầng daemon:
+</p>
+<ul>
+  <li>Rule <code>listen</code>: <code>policy_match</code> chỉ emit cho connection vừa <code>opened</code> trong scan này.</li>
+  <li>Rule <code>outbound</code> không có tiêu chí đếm: như listen — chỉ khi <code>opened</code>.</li>
+  <li>Rule <code>outbound</code> có tiêu chí đếm (<code>min_connections</code>): giữ nguyên hành vi cũ (đánh giá mỗi scan trên tập hiện tại) vì ngưỡng có thể đạt ở bất kỳ scan nào, kể cả với các connection cũ.</li>
+</ul>
+<p>
+<strong>Chốt Q1 (2026-12-09) — phương án an toàn + dễ sửa nhất:</strong> phân loại theo loại rule như trên.
+Lý do: (1) <i>An toàn</i> — rule outbound-đếm giữ nguyên hành vi hiện tại, không có đường phát hiện beacon nào bị tắt;
+(2) <i>Dễ sửa nhất</i> — <code>PolicyEngine::evaluate()</code> không đổi chữ nào: tầng daemon chỉ thu hẹp input truyền vào
+(listen/không-đếm nhận tập <code>opened</code>, outbound-đếm nhận toàn bộ). Phương án "mọi rule chỉ trên opened" bị loại
+vì sai ngữ nghĩa với beacon và phải sửa engine mà không có lợi ích tương xứng.
+</p>
+
+<h2>Constraints</h2>
+<table>
+  <tr><th>Item</th><th>Giới hạn</th></tr>
+  <tr><td>Window cap</td><td>10,000 keys (đặt tên <code>MAX_TRACKED_CONNECTIONS</code>, cạnh các hằng caps của TASK-007 trong <code>monitor.rs</code>); evict theo <code>last_seen</code> cũ nhất, tie-break key tăng dần</td></tr>
+  <tr><td>Output cap</td><td>1 MiB/scan (<code>MAX_REPORT_BYTES</code> sẵn có); đếm trên bytes thực ghi của scan (kể cả <code>\n</code>); chạm cap → bỏ phần còn lại, 1 dòng warning stderr. Không cắt nửa event.</td></tr>
+  <tr><td>State</td><td>In-memory trong <code>nexorad</code>; core cung cấp tracker thuần (không I/O) để unit-test không cần đọc <code>/proc</code></td></tr>
+  <tr><td>Scan failure</td><td>Scan lỗi (tạm thời) thì <b>không</b> tính là "mọi socket đã đóng": giữ nguyên tracker, không emit <code>closed</code>, retry vòng sau (như hành vi hiện tại)</td></tr>
+  <tr><td>Ordering</td><td>Mọi output deterministic: sort theo connection key (<code>BTreeMap</code>), không phụ thuộc hash order</td></tr>
+  <tr><td>Deps</td><td>Không thêm. Timestamp dùng hàm ISO-8601 sẵn có trong <code>monitor.rs</code></td></tr>
+  <tr><td>Zero-trust</td><td>Không đổi: unprivileged, read-only <code>/proc</code>, output file vẫn append + mode 0600</td></tr>
+</table>
+
+<h2>Output JSONL Schema</h2>
+<p>Thêm hai <code>event_type</code> mới; schema hiện tại giữ nguyên từng field. <code>context</code> dùng lại
+<code>JsonlContext</code> sẵn có (cho <code>closed</code> là snapshot lần cuối):</p>
+<pre>{
+  "timestamp": "2026-12-09T10:30:45Z",
+  "event_type": "connection_opened",     // hoặc "connection_closed"
+  "severity": null,                      // field bị skip khi None như hiện tại — delta events không mang severity
+  "rule_id": null,                       // skip khi None
+  "context": { ... y hệt policy_match ... }
+}</pre>
+<p><strong>Chốt Q2 (2026-12-09): có emit <code>scan_summary</code> mỗi scan thành công</strong> (không emit khi scan lỗi).
+Dạng (điểm mở rộng schema duy nhất, additive — sửa 1 dòng struct + 1 field optional trong <code>JsonlEvent</code>,
+<code>context</code> giữ nguyên cấu trúc, dùng snapshot rỗng mặc định):</p>
+<pre>{
+  "timestamp": "2026-12-09T10:30:45Z",
+  "event_type": "scan_summary",
+  "summary": {
+    "connections": 42, "opened": 3, "closed": 1,
+    "lines_read": 1234, "unparsed_lines": 2
+  },
+  "context": { ... }
+}</pre>
+<p>Lý do: (1) <i>An toàn</i> — field lạ bị consumer cũ bỏ qua (JSON consumers tiêu chuẩn), cấu trúc <code>context</code> không đổi;
+(2) <i>Dễ sửa nhất</i> —counts đã có sẵn trong <code>ScanResult</code>/<code>Delta</code>, chỉ là việc serialize thêm; phần thưởng:
+SIEM có heartbeat + biết daemon còn sống mà không cần phân tích vắng mặt sự kiện.</p>
+
+<h2>Acceptance Criteria</h2>
+<ol>
+  <li>Scan 1 thấy socket A, scan 2 vẫn thấy A → scan 2 <b>không</b> emit <code>opened</code>/<code>policy_match</code> cho A (listen rule)</li>
+  <li>Socket A xuất hiện ở scan N (không có ở N−1) → đúng 1 <code>connection_opened</code> + <code>policy_match</code> theo rule khớp</li>
+  <li>Socket A có ở N−1, vắng ở N → đúng 1 <code>connection_closed</code> với context của lần cuối thấy; scan N+1 không emit lại</li>
+  <li>Scan đầu tiên sau khởi động: mọi socket hiện tại đều là <code>opened</code> (baseline)</li>
+  <li>Đạt &gt;10,000 keys → tracker không vượt cap; evict theo <code>last_seen</code>; không emit <code>closed</code> cho entry bị evict; không OOM</li>
+  <li>Output một scan vượt 1 MiB → stdout/file nhận đúng prefix ≤ 1 MiB, không dòng cụt, stderr có 1 dòng warning, daemon tiếp tục vòng sau bình thường</li>
+  <li>Scan failure tạm thời (fixture <code>/proc</code> mất giữa chừng) → không <code>closed</code> hàng loạt, không mất tracker; stderr <code>error: scan failed:</code> như hiện tại</li>
+  <li>Outbound rule đếm (<code>min_connections</code>) đạt ngưỡng ở scan N với các connection đã cũ → vẫn emit <code>policy_match</code> ở N (không chờ opened mới)</li>
+  <li>Thứ tự events trong scan deterministic: closed ↑key, opened ↑key, policy_match (rule order, ↑key), summary; integration test assert exact sequence theo timestamp đã freeze</li>
+  <li>Mỗi scan thành công emit đúng 1 <code>scan_summary</code> với counts khớp <code>ScanResult</code>/<code>Delta</code> của vòng đó; scan lỗi không emit summary</li>
+  <li>Regression: toàn bộ test TASK-007/008/009 hiện có vẫn pass trừ những test assert hành vi emit-lặp-mỗi-scan (cập nhật có chủ đích, liệt kê trong PR)</li>
+  <li>CI gate 4 lệnh xanh: <code>fmt --check</code>, <code>clippy -D warnings</code>, <code>test</code>, <code>build</code></li>
+</ol>
+
+<h2>Open Questions (Resolved 2026-12-09)</h2>
+<ul>
+  <li><em>Q1:</em> <strong>Chốt: phân loại theo loại rule</strong> — listen/outbound-không-đếm chỉ trên <code>opened</code>;
+      outbound-đếm giữ nguyên hành vi hiện tại (toàn bộ tập mỗi scan). An toàn nhất (không tắt đường phát hiện beacon nào)
+      và dễ sửa nhất (<code>evaluate()</code> không đổi, chỉ thu hẹp input ở tầng daemon). Chi tiết §Semantics.</li>
+  <li><em>Q2:</em> <strong>Chốt: có emit <code>scan_summary</code> mỗi scan thành công</strong> — 1 field additive <code>summary</code>,
+      <code>context</code> giữ nguyên cấu trúc. An toàn (consumer cũ bỏ qua field lạ) và rẻ (counts đã có sẵn), đổi lại SIEM có heartbeat rõ ràng.</li>
+  <li><em>Q3:</em> <strong>Chốt: bỏ phần còn lại của scan</strong> khi chạm 1 MiB — dừng emit, giữ đúng prefix hợp lệ, 1 dòng warning stderr.
+      Bỏ rơi theo độ ưu tiên bị loại: thêm nhánh/độ phức tạp vào đường ghi mà scenario gần như không bao giờ xảy ra
+      (cap chỉ chạm khi có bão connection, lúc đó chạy tiếp cũng vô ích).</li>
+  <li><em>Q4:</em> <strong>Chốt: chấp nhận heuristic inode</strong> — inode thuộc key; trường hợp inode tái sử dụng cùng 5-tuple trong
+      một khoảng scan được coi là cùng connection (sai lệch tối đa: mất 1 cặp opened/closed, không sai lệch dữ liệu nào khác).
+      Thêm <code>tx/rx queue</code> vào key bị loại: queue thay đổi liên tục theo hoạt động bình thường → vỡ delta mỗi vòng.
+      Ghi rõ giới hạn này trong README.</li>
+</ul>
+
+<h2>Implementation Plan</h2>
+<ol>
+  <li><b>PR-A:</b> <code>nexora-core/src/monitor.rs</code> — <code>ConnectionTracker</code> thuần (key, <code>last_seen</code>, snapshot context):
+      <code>observe(scan: &amp;[ConnectionEntry], now: u64) -&gt; Delta { opened, closed }</code>, LRU evict ở <code>MAX_TRACKED_CONNECTIONS</code>,
+      unit tests (baseline, opened/closed, evict-không-emit-closed, inode tái sử dụng). Xoá <code>ponytail:</code> comment ở đầu file khi cap được enforce.</li>
+  <li><b>PR-B:</b> <code>nexorad/src/main.rs</code> — nuôi tracker mỗi vòng scan thành công; emit theo thứ tự closed → opened → policy_match
+      (listen/không-đếm chỉ trên opened; outbound-đếm trên toàn bộ tập); áp output cap 1 MiB/scan + warning 1 lần;
+      thêm <code>scan_summary</code> mỗi scan thành công (Q2). Cập nhật integration tests trong <code>crates/nexorad/tests/binary.rs</code>:
+      fixture 2-scan liên tiếp chứng minh không trùng lặp.</li>
+  <li><b>PR-C:</b> README (bỏ honesty note ponytail, thêm delta events + heuristic inode vào mục TASK-009, thêm mục TASK-010),
+      cập nhật test cũ assert emit-lặp, chạy đủ CI gate 4 lệnh.</li>
+</ol>
+
+<p class="box">
+<strong>Thay đổi hành vi cần lưu ý khi review:</strong> số dòng <code>policy_match</code> của listener dài hạn giảm mạnh (1 lần lúc mở thay vì mỗi 30s).
+Consumer SIEM đang dựa trên "match lặp lại = còn tồn tại" sẽ cần chuyển sang dựa vào <code>connection_opened/closed</code>.
+Không có thay đổi schema field nào của <code>policy_match</code>.
+</p>
+
+<p class="box done">
+<strong>Sẵn sàng triển khai</strong> — Q1–Q4 resolved 2026-12-09. Branch <code>task/010-connection-delta-events</code> chờ lệnh mở PR-A.
+</p>
+
+</body>
+</html>

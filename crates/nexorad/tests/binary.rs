@@ -108,6 +108,31 @@ fn wait_with_timeout(
     }
 }
 
+/// Copies `src` proc-root tree to a writable temp copy (TASK-010 tests
+/// mutate fixture tables between scans to drive delta events).
+fn copy_proc_tree(src: &std::path::Path, dest: &std::path::Path) {
+    fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), &target).unwrap();
+            }
+        }
+    }
+    copy_dir(src, dest);
+}
+
+/// Replaces the ssh-listen line (port 22, inode 100002) in a copied
+/// fixture `net/tcp` with a header-only table (socket closed).
+fn remove_ssh_line(root: &std::path::Path) {
+    let header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
+    fs::write(root.join("net/tcp"), header).unwrap();
+}
+
 fn create_test_files() -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
     let temp_dir = std::env::temp_dir().join(format!("nexora_test_{}", std::process::id()));
     fs::create_dir_all(&temp_dir).unwrap();
@@ -644,5 +669,178 @@ output_path: null
     assert!(
         stderr.contains("error: scan failed:"),
         "expected scan-failure log on stderr, got: {stderr}"
+    );
+}
+
+/// TASK-010: second scan of an unchanged fixture must not re-emit
+/// `connection_opened` or listen `policy_match`, but must emit exactly
+/// one `scan_summary` per successful scan. Output goes to a file because
+/// stdout is only readable after the child exits.
+#[cfg(unix)]
+#[test]
+fn second_scan_of_unchanged_fixture_emits_no_delta() {
+    let temp_dir = std::env::temp_dir().join(format!("nexora_delta_test_{}", std::process::id()));
+    fs::create_dir_all(&temp_dir).unwrap();
+    let config_path = temp_dir.join("config.yaml");
+    let rules_path = temp_dir.join("rules.yaml");
+    let output_path = temp_dir.join("events.jsonl");
+    let config_yaml = format!(
+        r#"
+scan_interval_secs: 10
+rules_path: "{}"
+output_path: "{}"
+"#,
+        rules_path.display(),
+        output_path.display()
+    );
+    fs::write(&config_path, &config_yaml).unwrap();
+    fs::write(
+        &rules_path,
+        r#"
+- id: "ssh-listen"
+  description: "SSH listening"
+  match:
+    type: "listen"
+    protocol: ["tcp"]
+    local_port: 22
+  severity: "high"
+  tags: ["ssh"]
+"#,
+    )
+    .unwrap();
+
+    let mut child = Command::new(CARGO_BIN_EXE_NEXORAD)
+        .args(["--config", config_path.to_str().unwrap()])
+        .env("NEXORA_TEST_PROC_ROOT", fixture_proc_root())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to run nexorad binary");
+
+    // Two full scans: scan 1 at t≈0, scan 2 at t≈10s. Poll the file.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut summaries = 0usize;
+    while std::time::Instant::now() < deadline {
+        if let Ok(content) = fs::read_to_string(&output_path) {
+            summaries = content.matches("\"event_type\":\"scan_summary\"").count();
+            if summaries >= 2 {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    send_signal(child.id(), "TERM");
+    let status = wait_with_timeout(&mut child, Duration::from_secs(2));
+    assert_eq!(status.code(), Some(0));
+
+    let content = fs::read_to_string(&output_path).expect("output file");
+    let opened = content
+        .matches("\"event_type\":\"connection_opened\"")
+        .count();
+    let matches = content.matches("\"event_type\":\"policy_match\"").count();
+    assert!(opened >= 1, "scan 1 must emit opened events: {content}");
+    assert_eq!(
+        matches, 1,
+        "listen policy_match must fire once (scan 1 opened only): {content}"
+    );
+    assert_eq!(summaries, 2, "one scan_summary per successful scan");
+    // opened count must equal scan-1 connections only (no re-emit at scan 2).
+    let first_summary: serde_json::Value = content
+        .lines()
+        .find(|l| l.contains("scan_summary"))
+        .and_then(|l| serde_json::from_str(l).ok())
+        .expect("first summary parses");
+    assert_eq!(
+        first_summary["summary"]["opened"].as_u64().unwrap(),
+        opened as u64,
+        "total opened == scan-1 opened (scan 2 opened nothing new)"
+    );
+}
+
+/// TASK-010: removing the ssh line between scans emits exactly one
+/// `connection_closed` for it, and the next scan_summary reports it.
+#[cfg(unix)]
+#[test]
+fn removed_socket_emits_connection_closed_once() {
+    let temp_dir = std::env::temp_dir().join(format!("nexora_closed_test_{}", std::process::id()));
+    fs::create_dir_all(&temp_dir).unwrap();
+    let proc_copy = temp_dir.join("proc");
+    copy_proc_tree(&fixture_proc_root(), &proc_copy);
+
+    let config_path = temp_dir.join("config.yaml");
+    let rules_path = temp_dir.join("rules.yaml");
+    let output_path = temp_dir.join("events.jsonl");
+    let config_yaml = format!(
+        r#"
+scan_interval_secs: 10
+rules_path: "{}"
+output_path: "{}"
+"#,
+        rules_path.display(),
+        output_path.display()
+    );
+    fs::write(&config_path, &config_yaml).unwrap();
+    fs::write(
+        &rules_path,
+        r#"
+- id: "ssh-listen"
+  description: "SSH listening"
+  match:
+    type: "listen"
+    protocol: ["tcp"]
+    local_port: 22
+  severity: "high"
+  tags: ["ssh"]
+"#,
+    )
+    .unwrap();
+
+    let mut child = Command::new(CARGO_BIN_EXE_NEXORAD)
+        .args(["--config", config_path.to_str().unwrap()])
+        .env("NEXORA_TEST_PROC_ROOT", &proc_copy)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to run nexorad binary");
+
+    // Wait for scan 1's summary, then close the socket on disk, then wait
+    // for scan 2's summary.
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Ok(c) = fs::read_to_string(&output_path) {
+            if c.contains("\"event_type\":\"scan_summary\"") {
+                break;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "scan 1 summary never appeared"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    remove_ssh_line(&proc_copy);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while std::time::Instant::now() < deadline {
+        if let Ok(c) = fs::read_to_string(&output_path) {
+            if c.matches("\"event_type\":\"connection_closed\"").count() >= 1 {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    send_signal(child.id(), "TERM");
+    let status = wait_with_timeout(&mut child, Duration::from_secs(2));
+    assert_eq!(status.code(), Some(0));
+
+    let content = fs::read_to_string(&output_path).expect("output file");
+    let ssh_closed: Vec<&str> = content
+        .lines()
+        .filter(|l| l.contains("connection_closed") && l.contains("\"local_port\":22"))
+        .collect();
+    assert_eq!(
+        ssh_closed.len(),
+        1,
+        "exactly one closed for the removed ssh socket: {content}"
     );
 }

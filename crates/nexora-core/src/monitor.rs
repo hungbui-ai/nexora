@@ -15,8 +15,13 @@ use crate::exposure::{
 };
 use serde::{Deserialize, Serialize};
 
-// ponytail: spec's 10,000-connection LRU window not enforced yet; the
-// TASK-007 socket-table caps (MAX_SOCKET_ENTRIES etc.) bound each scan.
+/// Maximum tracked connections (TASK-010 LRU window cap). The value
+/// matches `MAX_SOCKET_ENTRIES`; eviction is silent (no `connection_closed`
+/// event) so an over-cap scan never emits an event storm.
+pub const MAX_TRACKED_CONNECTIONS: usize = 10_000;
+/// Per-scan output byte cap (1 MiB). Events exceeding this are dropped
+/// with one stderr warning; valid prefix is preserved.
+pub const MAX_SCAN_OUTPUT_BYTES: usize = 1_048_576;
 /// Default scan interval seconds.
 pub const DEFAULT_SCAN_INTERVAL_SECS: u64 = 30;
 /// Minimum scan interval seconds.
@@ -261,12 +266,29 @@ pub struct ScanResult {
     pub unparsed_lines: u64,
 }
 
+/// Per-scan counters carried by `scan_summary` events (TASK-010, spec Q2).
+/// Additive field: older JSON consumers ignore it.
+#[derive(Debug, Clone, Serialize)]
+pub struct ScanSummary {
+    /// Total connections seen in this scan.
+    pub connections: usize,
+    /// Connections newly opened this scan.
+    pub opened: usize,
+    /// Connections closed since the previous scan.
+    pub closed: usize,
+    /// Socket-table lines read this scan.
+    pub lines_read: u64,
+    /// Unparsed socket lines this scan.
+    pub unparsed_lines: u64,
+}
+
 /// A JSONL event emitted by the policy engine.
 #[derive(Debug, Clone, Serialize)]
 pub struct JsonlEvent {
     /// ISO 8601 timestamp.
     pub timestamp: String,
-    /// Event type: "policy_match" | "scan_summary".
+    /// Event type: "policy_match" | "connection_opened" | "connection_closed"
+    /// | "scan_summary".
     pub event_type: String,
     /// Rule ID that matched (for policy_match).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -274,8 +296,24 @@ pub struct JsonlEvent {
     /// Severity for policy_match.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub severity: Option<String>,
-    /// Context from the connection entry.
+    /// Per-scan counters (scan_summary only, TASK-010 Q2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<ScanSummary>,
+    /// Context from the connection entry. Skipped when all fields are
+    /// default/empty (used by scan_summary to save output cap).
+    #[serde(skip_serializing_if = "is_empty_context")]
     pub context: JsonlContext,
+}
+
+/// Returns true if context has only default/empty values (scan_summary case).
+fn is_empty_context(c: &JsonlContext) -> bool {
+    c.protocol.is_empty()
+        && c.local_addr.is_empty()
+        && c.remote_addr.is_empty()
+        && c.pid.is_none()
+        && c.comm.is_none()
+        && c.inode == 0
+        && c.exposure_class.is_empty()
 }
 
 /// Context object for JSONL output.
@@ -342,6 +380,12 @@ impl PolicyEngine {
         Self::new(rules)
     }
 
+    /// Read-only view of the loaded rules (TASK-010: the daemon partitions
+    /// evaluation input by rule kind without mutating engine semantics).
+    pub fn rules(&self) -> &[PolicyRule] {
+        &self.rules
+    }
+
     /// Evaluates all rules against the given connections and returns matching events.
     pub fn evaluate(&self, connections: &[ConnectionEntry]) -> Vec<JsonlEvent> {
         let mut events = Vec::new();
@@ -350,13 +394,28 @@ impl PolicyEngine {
         for rule in &self.rules {
             let matches = self.match_rule(rule, connections);
             for conn in matches {
-                events.push(JsonlEvent {
-                    timestamp: now.clone(),
-                    event_type: "policy_match".to_string(),
-                    rule_id: Some(rule.id.clone()),
-                    severity: Some(rule.severity.clone()),
-                    context: JsonlContext::from(&conn),
-                });
+                events.push(policy_match_event(rule, &conn, &now));
+            }
+        }
+        events
+    }
+
+    /// Evaluates only the rules in `subset` (indices into [`Self::rules`])
+    /// over `connections`, preserving rule order. Used by the daemon
+    /// (TASK-010 Q1) to feed opened-only rules a narrower input while
+    /// counting rules keep receiving the full connection set — the engine
+    /// itself stays unchanged.
+    pub fn evaluate_subset(
+        &self,
+        subset: &[usize],
+        connections: &[ConnectionEntry],
+    ) -> Vec<JsonlEvent> {
+        let mut events = Vec::new();
+        let now = current_timestamp_iso();
+        for &idx in subset {
+            let rule = &self.rules[idx];
+            for conn in self.match_rule(rule, connections) {
+                events.push(policy_match_event(rule, &conn, &now));
             }
         }
         events
@@ -485,6 +544,182 @@ impl PolicyEngine {
             results.extend(recent);
         }
         results
+    }
+}
+
+fn policy_match_event(rule: &PolicyRule, conn: &ConnectionEntry, now: &str) -> JsonlEvent {
+    JsonlEvent {
+        timestamp: now.to_string(),
+        event_type: "policy_match".to_string(),
+        rule_id: Some(rule.id.clone()),
+        severity: Some(rule.severity.clone()),
+        summary: None,
+        context: JsonlContext::from(conn),
+    }
+}
+
+/// Whether an outbound rule counts connections over a window (TASK-010 Q1):
+/// such rules must see the full current set every scan; all other rules
+/// only fire on newly opened connections.
+pub fn is_counting_rule(rule: &PolicyRule) -> bool {
+    matches!(
+        &rule.match_,
+        PolicyMatch::Outbound(m)
+            if m.min_connections.is_some()
+                || m.window_seconds.is_some()
+                || m.unique_destinations.is_some()
+    )
+}
+
+/// Current Unix time in seconds. Public so the daemon can feed the same
+/// clock to [`ConnectionTracker`] that scan entries carry.
+pub fn current_timestamp_pub() -> u64 {
+    current_timestamp()
+}
+
+/// ISO-8601 UTC timestamp for `secs` (public for the daemon's delta and
+/// summary events; same converter policy events use).
+pub fn iso8601_pub(secs: u64) -> String {
+    iso8601(secs)
+}
+
+/// Cross-scan connection identity (TASK-010): the 5-tuple plus inode.
+/// Inode belongs to the key because the kernel recycles inodes; without it
+/// two different sockets would merge into one tracked connection. Derived
+/// `Ord` orders by protocol, local then remote address/port, then inode —
+/// the deterministic emit order required by the spec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ConnectionKey {
+    protocol: SocketProtocol,
+    local_addr: IpAddr,
+    local_port: u16,
+    remote_addr: IpAddr,
+    remote_port: u16,
+    inode: u64,
+}
+
+impl From<&ConnectionEntry> for ConnectionKey {
+    fn from(c: &ConnectionEntry) -> Self {
+        ConnectionKey {
+            protocol: c.protocol,
+            local_addr: c.local_addr,
+            local_port: c.local_port,
+            remote_addr: c.remote_addr,
+            remote_port: c.remote_port,
+            inode: c.inode,
+        }
+    }
+}
+
+/// Delta between the previous scan and the current one: connections that
+/// appeared (`opened`) and connections that vanished (`closed`, carrying
+/// their last-seen snapshot). Both lists are ascending by connection key.
+#[derive(Debug, Clone, Default)]
+pub struct Delta {
+    pub opened: Vec<ConnectionEntry>,
+    pub closed: Vec<ConnectionEntry>,
+}
+
+/// Pure cross-scan connection tracker (TASK-010, spec §Semantics).
+/// No I/O: the caller feeds each successful scan's connections and emits
+/// the returned delta. A failed scan must not call `observe` at all —
+/// that is how "scan failure" stays distinct from "everything closed".
+pub struct ConnectionTracker {
+    /// Key -> (last-seen entry snapshot, last-seen scan time).
+    tracked: BTreeMap<ConnectionKey, (ConnectionEntry, u64)>,
+}
+
+impl ConnectionTracker {
+    pub fn new() -> Self {
+        ConnectionTracker {
+            tracked: BTreeMap::new(),
+        }
+    }
+
+    /// Number of currently tracked connections (≤ [`MAX_TRACKED_CONNECTIONS`]).
+    pub fn len(&self) -> usize {
+        self.tracked.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tracked.is_empty()
+    }
+
+    /// Folds one successful scan into the tracker and returns its delta.
+    ///
+    /// Keys absent from `scan` are removed and reported in `closed` —
+    /// unless they were evicted by the LRU cap in an earlier step of this
+    /// same call (eviction is silent). Entries still over the cap after
+    /// the scan are evicted by oldest `last_seen`, tie-break ascending key.
+    pub fn observe(&mut self, scan: &[ConnectionEntry], now: u64) -> Delta {
+        let mut delta = Delta::default();
+        let mut present: BTreeSet<ConnectionKey> = BTreeSet::new();
+        // New keys collected here; pushed to `opened` after the loop in key
+        // order, so opened is sorted regardless of scan input order.
+        let mut opened_keys: BTreeSet<ConnectionKey> = BTreeSet::new();
+
+        for entry in scan {
+            let key = ConnectionKey::from(entry);
+            if !present.insert(key) {
+                continue; // duplicate key within one scan: first wins
+            }
+            match self.tracked.get_mut(&key) {
+                Some((snapshot, last_seen)) => {
+                    *snapshot = entry.clone();
+                    *last_seen = now;
+                }
+                None => {
+                    self.tracked.insert(key, (entry.clone(), now));
+                    opened_keys.insert(key);
+                }
+            }
+        }
+        // LRU cap FIRST (silent): evict by oldest last_seen (tie-break key
+        // asc) before computing closed/opened, so an evicted key can never
+        // surface as a spurious `closed` in this scan.
+        if self.tracked.len() > MAX_TRACKED_CONNECTIONS {
+            let mut by_age: Vec<(u64, ConnectionKey)> = self
+                .tracked
+                .iter()
+                .map(|(k, (_, seen))| (*seen, *k))
+                .collect();
+            by_age.sort();
+            let excess = self.tracked.len() - MAX_TRACKED_CONNECTIONS;
+            for (_, key) in by_age.into_iter().take(excess) {
+                self.tracked.remove(&key);
+            }
+        }
+
+        // Closed: keys tracked before this scan but absent now and not
+        // evicted above. BTreeMap iteration is ascending key order, so
+        // `closed` comes out sorted.
+        let gone: Vec<ConnectionKey> = self
+            .tracked
+            .keys()
+            .filter(|k| !present.contains(k))
+            .copied()
+            .collect();
+        for key in gone {
+            if let Some((snapshot, _)) = self.tracked.remove(&key) {
+                delta.closed.push(snapshot);
+            }
+        }
+
+        // Materialise `opened` from the live map (entries evicted above in
+        // this same call must not appear), ascending by key.
+        for key in &opened_keys {
+            if let Some((snapshot, _)) = self.tracked.get(key) {
+                delta.opened.push(snapshot.clone());
+            }
+        }
+
+        delta
+    }
+}
+
+impl Default for ConnectionTracker {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -659,8 +894,21 @@ pub fn scan_connections(
     // `kept_inodes` holds every inode kept this scan (listen + UDP).
     prev_udp_state.retain(|inode, _| kept_inodes.contains(inode));
 
-    // Scan owners for kept entries
-    let owner_resolution = scan_owners(source_root, &kept_entries)?;
+    // Extend the owner scan to outbound TCP inodes too (TASK-010): the
+    // daemon previously emitted outbound entries with unknown owners,
+    // because only kept (listen+UDP) inodes were resolved. The owner scan
+    // itself is capped independently (MAX_PROCESSES_SCANNED etc.).
+    let mut owner_entries: Vec<SocketEntry> = kept_entries.clone();
+    for e in &tcp_established {
+        owner_entries.push(SocketEntry {
+            protocol: e.0,
+            local: e.1,
+            port: e.2,
+            inode: e.5,
+        });
+    }
+    // Scan owners for kept entries plus outbound TCP inodes.
+    let owner_resolution = scan_owners(source_root, &owner_entries)?;
     // Build a map for quick lookup: inode -> (pid, comm)
     let mut owner_map: BTreeMap<u64, (Option<u32>, Option<String>)> = BTreeMap::new();
     for pair in &owner_resolution.pairs {
@@ -1292,5 +1540,90 @@ mod tests {
             "stale UDP inodes must be pruned, got {state:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ── TASK-010: ConnectionTracker ─────────────────────────────────
+
+    fn listen_entry(inode: u64, port: u16, ts: u64) -> ConnectionEntry {
+        let entry = crate::exposure::SocketEntry {
+            protocol: SocketProtocol::Tcp,
+            local: "0.0.0.0".parse().unwrap(),
+            port,
+            inode,
+        };
+        let mut conn = ConnectionEntry::from_listen(&entry, Some(100), Some("sshd".to_string()));
+        conn.timestamp = ts;
+        conn
+    }
+
+    #[test]
+    fn tracker_baseline_then_opened_closed() {
+        let mut tracker = ConnectionTracker::new();
+        let d0 = tracker.observe(&[listen_entry(1, 22, 1000)], 1000);
+        assert_eq!(d0.opened.len(), 1, "first scan is the baseline");
+        assert!(d0.closed.is_empty());
+
+        let d1 = tracker.observe(&[listen_entry(1, 22, 1030)], 1030);
+        assert!(
+            d1.opened.is_empty() && d1.closed.is_empty(),
+            "unchanged: no delta"
+        );
+
+        let d2 = tracker.observe(&[], 1060);
+        assert!(d2.opened.is_empty());
+        assert_eq!(d2.closed.len(), 1);
+        assert_eq!(d2.closed[0].inode, 1, "closed carries last-seen snapshot");
+
+        let d3 = tracker.observe(&[], 1090);
+        assert!(
+            d3.opened.is_empty() && d3.closed.is_empty(),
+            "closed fires once"
+        );
+    }
+
+    #[test]
+    fn tracker_opened_sorted_ascending_by_key() {
+        let mut tracker = ConnectionTracker::new();
+        let d = tracker.observe(
+            &[listen_entry(9, 443, 1000), listen_entry(1, 22, 1000)],
+            1000,
+        );
+        assert_eq!(
+            d.opened.iter().map(|c| c.local_port).collect::<Vec<_>>(),
+            [22, 443],
+            "opened sorted ascending by key"
+        );
+    }
+
+    #[test]
+    fn tracker_eviction_is_silent_and_reappearance_is_opened() {
+        let mut tracker = ConnectionTracker::new();
+        // One entry at t=1000.
+        tracker.observe(&[listen_entry(1, 22, 1000)], 1000);
+        // Flood with MAX_TRACKED_CONNECTIONS fresh keys at t=2000 (new inodes).
+        let flood: Vec<ConnectionEntry> = (0..MAX_TRACKED_CONNECTIONS as u64)
+            .map(|i| listen_entry(10_000 + i, 22, 2000))
+            .collect();
+        let d = tracker.observe(&flood, 2000);
+        assert_eq!(tracker.len(), MAX_TRACKED_CONNECTIONS, "window capped");
+        assert!(d.closed.is_empty(), "evicted keys emit no closed");
+        // The evicted key reappears -> fresh opened.
+        let d2 = tracker.observe(&[listen_entry(1, 22, 2030)], 2030);
+        assert!(
+            d2.opened.iter().any(|c| c.inode == 1),
+            "reappearance is opened"
+        );
+    }
+
+    #[test]
+    fn tracker_reused_inode_same_tuple_is_same_connection() {
+        // Q4 heuristic: same 5-tuple + inode across scans = same connection,
+        // even if owner name changed.
+        let mut tracker = ConnectionTracker::new();
+        tracker.observe(&[listen_entry(7, 22, 1000)], 1000);
+        let mut again = listen_entry(7, 22, 1030);
+        again.comm = Some("renamed".to_string());
+        let d = tracker.observe(&[again], 1030);
+        assert!(d.opened.is_empty() && d.closed.is_empty());
     }
 }

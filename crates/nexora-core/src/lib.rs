@@ -19,7 +19,8 @@
 //! [`render_report`]. The monitor surface is re-exported from
 //! [`monitor`]: [`DaemonConfig`], [`PolicyRule`], [`PolicyEngine`],
 //! [`ConnectionEntry`], [`ScanResult`], [`JsonlEvent`],
-//! [`OwnerResolution`], and [`scan_owners`].
+//! [`OwnerResolution`], [`scan_owners`], [`ConnectionTracker`],
+//! [`Delta`], and [`MAX_TRACKED_CONNECTIONS`] (TASK-010).
 
 pub mod detection;
 pub mod error;
@@ -38,8 +39,10 @@ pub use exposure::{
     MAX_SOCKET_TABLE_LINES, SUMMARY_DEFAULT_TOP, SUMMARY_MAX_TOP,
 };
 pub use monitor::{
-    scan_connections, scan_owners, ConnectionEntry, DaemonConfig, JsonlEvent, OwnerResolution,
-    PolicyEngine, PolicyRule, ScanResult,
+    current_timestamp_pub, is_counting_rule, iso8601_pub, scan_connections, scan_owners,
+    ConnectionEntry, ConnectionTracker, DaemonConfig, Delta, JsonlContext, JsonlEvent,
+    OwnerResolution, PolicyEngine, PolicyMatch, PolicyRule, ScanResult, ScanSummary,
+    MAX_SCAN_OUTPUT_BYTES, MAX_TRACKED_CONNECTIONS,
 };
 
 /// The version of the Nexora workspace.
