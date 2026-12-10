@@ -19,6 +19,9 @@ use serde::{Deserialize, Serialize};
 /// matches `MAX_SOCKET_ENTRIES`; eviction is silent (no `connection_closed`
 /// event) so an over-cap scan never emits an event storm.
 pub const MAX_TRACKED_CONNECTIONS: usize = 10_000;
+/// Per-scan output byte cap (1 MiB). Events exceeding this are dropped
+/// with one stderr warning; valid prefix is preserved.
+pub const MAX_SCAN_OUTPUT_BYTES: usize = 1_048_576;
 /// Default scan interval seconds.
 pub const DEFAULT_SCAN_INTERVAL_SECS: u64 = 30;
 /// Minimum scan interval seconds.
@@ -296,8 +299,21 @@ pub struct JsonlEvent {
     /// Per-scan counters (scan_summary only, TASK-010 Q2).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<ScanSummary>,
-    /// Context from the connection entry.
+    /// Context from the connection entry. Skipped when all fields are
+    /// default/empty (used by scan_summary to save output cap).
+    #[serde(skip_serializing_if = "is_empty_context")]
     pub context: JsonlContext,
+}
+
+/// Returns true if context has only default/empty values (scan_summary case).
+fn is_empty_context(c: &JsonlContext) -> bool {
+    c.protocol.is_empty()
+        && c.local_addr.is_empty()
+        && c.remote_addr.is_empty()
+        && c.pid.is_none()
+        && c.comm.is_none()
+        && c.inode == 0
+        && c.exposure_class.is_empty()
 }
 
 /// Context object for JSONL output.

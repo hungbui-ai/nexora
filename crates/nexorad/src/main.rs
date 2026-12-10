@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use nexora_core::{
     ConnectionEntry, ConnectionTracker, DaemonConfig, Delta, Error, JsonlContext, JsonlEvent,
-    PolicyEngine, PolicyMatch, Result, ScanResult, ScanSummary, MAX_REPORT_BYTES,
+    PolicyEngine, PolicyMatch, Result, ScanResult, ScanSummary, MAX_SCAN_OUTPUT_BYTES,
 };
 
 fn main() -> ExitCode {
@@ -218,7 +218,7 @@ fn run_daemon_loop(
         for event in &events {
             let json = serde_json::to_string(event)
                 .map_err(|_| Error::internal("cannot serialize event"))?;
-            if emitted + json.len() + 1 > MAX_REPORT_BYTES {
+            if emitted + json.len() + 1 > MAX_SCAN_OUTPUT_BYTES {
                 truncated = true;
                 break;
             }

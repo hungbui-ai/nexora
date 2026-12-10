@@ -42,7 +42,7 @@ pub use monitor::{
     current_timestamp_pub, is_counting_rule, iso8601_pub, scan_connections, scan_owners,
     ConnectionEntry, ConnectionTracker, DaemonConfig, Delta, JsonlContext, JsonlEvent,
     OwnerResolution, PolicyEngine, PolicyMatch, PolicyRule, ScanResult, ScanSummary,
-    MAX_TRACKED_CONNECTIONS,
+    MAX_SCAN_OUTPUT_BYTES, MAX_TRACKED_CONNECTIONS,
 };
 
 /// The version of the Nexora workspace.
