@@ -40,6 +40,22 @@ pub struct DaemonConfig {
     /// Optional output file path (stdout if None).
     #[serde(default)]
     pub output_path: Option<String>,
+    /// Unix socket for operator firewall operations (TASK-011).
+    /// Unset (default) disables the privileged IPC channel:
+    /// detection-only mode, no socket is created.
+    #[serde(default)]
+    pub ipc_socket_path: Option<String>,
+    /// Administrator opt-in for firewall apply/remove (TASK-011
+    /// policy, D13-011). Default false: every privileged request
+    /// is denied and audited. Set out of band by the administrator;
+    /// the daemon never writes config.
+    #[serde(default)]
+    pub firewall_control_enabled: bool,
+    /// Absolute nft binary path (TASK-011). Default
+    /// `/usr/sbin/nft`; PATH is never consulted. Tests inject a
+    /// fake-harness stub path.
+    #[serde(default)]
+    pub nft_path: Option<String>,
 }
 
 fn default_scan_interval() -> u64 {
@@ -299,6 +315,9 @@ pub struct JsonlEvent {
     /// Per-scan counters (scan_summary only, TASK-010 Q2).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<ScanSummary>,
+    /// Firewall block parameters (TASK-011 audit events only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub firewall: Option<FirewallContext>,
     /// Context from the connection entry. Skipped when all fields are
     /// default/empty (used by scan_summary to save output cap).
     #[serde(skip_serializing_if = "is_empty_context")]
@@ -314,6 +333,27 @@ fn is_empty_context(c: &JsonlContext) -> bool {
         && c.comm.is_none()
         && c.inode == 0
         && c.exposure_class.is_empty()
+}
+
+/// Firewall parameters carried by TASK-011 audit events
+/// (`firewall_applied`, `firewall_removed`, `firewall_expired`,
+/// `firewall_failed`, plus the `<event>_intent` records the
+/// fail-closed ordering writes before exec). Additive field:
+/// older JSON consumers ignore it.
+#[derive(Debug, Clone, Serialize)]
+pub struct FirewallContext {
+    /// Authenticated caller UID (from SO_PEERCRED, never the
+    /// caller's claim). `None` for daemon-initiated reap events.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor_uid: Option<u32>,
+    /// Blocked source IPv4 address.
+    pub source: String,
+    /// Transport protocol: `tcp` or `udp`.
+    pub protocol: String,
+    /// Blocked destination port.
+    pub port: u16,
+    /// Kernel element timeout in seconds (0 for remove/denied).
+    pub duration_secs: u64,
 }
 
 /// Context object for JSONL output.
@@ -554,6 +594,7 @@ fn policy_match_event(rule: &PolicyRule, conn: &ConnectionEntry, now: &str) -> J
         rule_id: Some(rule.id.clone()),
         severity: Some(rule.severity.clone()),
         summary: None,
+        firewall: None,
         context: JsonlContext::from(conn),
     }
 }
@@ -1221,6 +1262,9 @@ mod tests {
             scan_interval_secs: 30,
             rules_path: "/etc/nexora/rules.yaml".to_string(),
             output_path: None,
+            ipc_socket_path: None,
+            firewall_control_enabled: false,
+            nft_path: None,
         };
         assert!(config.validate().is_ok());
     }
@@ -1231,6 +1275,9 @@ mod tests {
             scan_interval_secs: 5,
             rules_path: "/etc/nexora/rules.yaml".to_string(),
             output_path: None,
+            ipc_socket_path: None,
+            firewall_control_enabled: false,
+            nft_path: None,
         };
         let err = config.validate().unwrap_err();
         assert_eq!(err.kind(), crate::error::ErrorKind::Usage);
@@ -1242,6 +1289,9 @@ mod tests {
             scan_interval_secs: 4000,
             rules_path: "/etc/nexora/rules.yaml".to_string(),
             output_path: None,
+            ipc_socket_path: None,
+            firewall_control_enabled: false,
+            nft_path: None,
         };
         let err = config.validate().unwrap_err();
         assert_eq!(err.kind(), crate::error::ErrorKind::Usage);

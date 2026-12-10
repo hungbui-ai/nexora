@@ -26,6 +26,8 @@ use nexora_core::{
     PolicyEngine, PolicyMatch, Result, ScanResult, ScanSummary, MAX_SCAN_OUTPUT_BYTES,
 };
 
+mod ipc;
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     match run(&args) {
@@ -61,6 +63,15 @@ fn run(args: &[String]) -> Result<()> {
         }
         None => Output::Stdout,
     };
+
+    // TASK-011: privileged IPC channel. Disabled unless the
+    // administrator configured a socket path (detection-only
+    // deployment needs no socket and no privilege). The scan
+    // loop below never calls into the IPC thread (AC3).
+    if let Some(ref socket_path) = config.ipc_socket_path {
+        let audit_output = output.clone_shared()?;
+        ipc::spawn(&config, socket_path.clone(), audit_output);
+    }
 
     // Run daemon loop with signal handling
     let mut output = output;
@@ -146,9 +157,35 @@ fn report(err: &Error) {
 }
 
 /// Output destination for JSONL events.
-enum Output {
+pub(crate) enum Output {
     Stdout,
     File(File),
+}
+
+impl Output {
+    /// A second handle to the same destination, for the IPC
+    /// thread's audit writes (TASK-011). Files are duplicated
+    /// with `try_clone` (shared offset, append mode); stdout is
+    /// just the shared standard stream.
+    pub(crate) fn clone_shared(&self) -> Result<Output> {
+        match self {
+            Output::Stdout => Ok(Output::Stdout),
+            Output::File(f) => f
+                .try_clone()
+                .map(Output::File)
+                .map_err(|_| Error::internal("cannot open audit output")),
+        }
+    }
+}
+
+/// Serializes and writes one audit event (TASK-011 fail-closed
+/// ordering lives in `ipc.rs`). Audit writes never pass through
+/// the per-scan output cap: a capped scan must still be able to
+/// audit a privileged operation.
+pub(crate) fn emit_audit(output: &mut Output, event: &JsonlEvent) -> Result<()> {
+    let json = serde_json::to_string(event)
+        .map_err(|_| Error::internal("cannot serialize audit event"))?;
+    write_event(output, &json)
 }
 
 /// Source root for /proc scanning. Production: `/proc`.
@@ -277,6 +314,7 @@ fn build_scan_events(
             rule_id: None,
             severity: None,
             summary: None,
+            firewall: None,
             context: JsonlContext::from(c),
         });
     }
@@ -287,6 +325,7 @@ fn build_scan_events(
             rule_id: None,
             severity: None,
             summary: None,
+            firewall: None,
             context: JsonlContext::from(c),
         });
     }
@@ -320,6 +359,7 @@ fn build_scan_events(
             lines_read: scan.lines_read,
             unparsed_lines: scan.unparsed_lines,
         }),
+        firewall: None,
         // No connection backs a summary; use an empty listen-shaped context
         // so the wire schema stays uniform across event types.
         context: JsonlContext {
