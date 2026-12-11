@@ -1,0 +1,9 @@
+[package]
+name = "retris-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Retris command-line interface (bootstrap: --version / --help only)"
+
+[dependencies]
+retris-core = { path = "../retris-core" }

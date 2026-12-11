@@ -1,6 +1,6 @@
-# nexora
+# retris
 
-Open-source Linux-first security agent and local security engine for Nexora.
+Open-source Linux-first security agent and local security engine for Retris.
 
 > This repository contains a Rust workspace with a shared core library,
 > a continuous monitoring daemon, and a CLI binary. The CLI implements
@@ -14,24 +14,24 @@ Open-source Linux-first security agent and local security engine for Nexora.
 
 ## Workspace layout
 
-- `crates/nexora-core` — shared core library: version and identifier,
+- `crates/retris-core` — shared core library: version and identifier,
   shared error contracts (TASK-003), SSH brute-force detection (TASK-005),
   host-exposure inventory parser and report builder (TASK-007),
   host-exposure summary (TASK-008), and continuous monitoring core
   (TASK-009: scanner, policy engine, JSONL serializer; TASK-010:
   connection tracker with delta events).
-- `crates/nexorad` — continuous monitoring daemon. Scans `/proc/net`
+- `crates/retrisd` — continuous monitoring daemon. Scans `/proc/net`
   tables for listening and outbound connections, evaluates YAML policy
   rules, emits JSONL events to stdout or file. Supports configurable
   interval (10–3600s), SIGTERM graceful shutdown.
-- `crates/nexora-cli` — CLI binary. Supports `--version` (`-V`),
+- `crates/retris-cli` — CLI binary. Supports `--version` (`-V`),
   `--help` (`-h`), `detect-ssh-brute-force --log <path>` (TASK-005),
   `report-host-exposure` (TASK-007), and `report-host-exposure-summary [--top N]` (TASK-008).
 
 ## Detection report (TASK-005)
 
 ```sh
-cargo run -p nexora-cli -- detect-ssh-brute-force --log /path/to/auth.log
+cargo run -p retris-cli -- detect-ssh-brute-force --log /path/to/auth.log
 ```
 
 Reads the operator-supplied log file line by line (streaming,
@@ -49,7 +49,7 @@ daemon.
 ## Host exposure inventory report (TASK-007)
 
 ```sh
-cargo run -p nexora-cli -- report-host-exposure
+cargo run -p retris-cli -- report-host-exposure
 ```
 
 Reads the local socket tables (`/proc/net/tcp`, `/proc/net/tcp6`,
@@ -92,14 +92,14 @@ MIT OR Apache-2.0. External dependencies: `serde_yaml` (config/rules),
 
 ```sh
 # Create config file
-cat > /etc/nexora/config.yaml << 'EOF'
+cat > /etc/retris/config.yaml << 'EOF'
 scan_interval_secs: 30
-rules_path: "/etc/nexora/rules.yaml"
-output_path: "/var/log/nexora/events.jsonl"
+rules_path: "/etc/retris/rules.yaml"
+output_path: "/var/log/retris/events.jsonl"
 EOF
 
 # Create rules file
-cat > /etc/nexora/rules.yaml << 'EOF'
+cat > /etc/retris/rules.yaml << 'EOF'
 - id: "public-ssh"
   description: "SSH listening on public interface"
   match:
@@ -124,7 +124,7 @@ cat > /etc/nexora/rules.yaml << 'EOF'
 EOF
 
 # Run daemon
-cargo run -p nexorad -- --config /etc/nexora/config.yaml
+cargo run -p retrisd -- --config /etc/retris/config.yaml
 ```
 
 The daemon runs foreground, scanning `/proc/net` tables every `scan_interval_secs`
@@ -196,14 +196,14 @@ The first protective capability: an **operator-explicit** temporary `nft` block 
 `(source, protocol, port)` triple. Nothing blocks automatically — scans, rules, and
 detections have no path to the apply operation. Expiry is kernel-enforced (`timeout`
 on the set element), so it needs no living agent. All operations are confined to a
-dedicated table `inet nexora`, chain `nexora_temporary` (priority -10, policy accept),
+dedicated table `inet retris`, chain `retris_temporary` (priority -10, policy accept),
 and concat set `blocked_pairs`; the default firewall policy is never touched.
 
 Enabled only by administrator config (default off; detection-only mode needs no socket
 and no privilege):
 
 ```yaml
-ipc_socket_path: "/run/nexora/ipc.sock"   # unset = channel disabled
+ipc_socket_path: "/run/retris/ipc.sock"   # unset = channel disabled
 firewall_control_enabled: true            # default false: deny + audit everything
 nft_path: "/usr/sbin/nft"                 # optional, default; PATH never consulted
 ```
@@ -211,7 +211,7 @@ nft_path: "/usr/sbin/nft"                 # optional, default; PATH never consul
 The daemon holds `CAP_NET_ADMIN` as an ambient/file capability on its dedicated
 account (D13-011; never root, never sudo/setuid). Callers authenticate from the
 kernel (`SO_PEERCRED` at accept) and must be root or a member of the
-`nexora-operators` group; policy is re-checked per request, default-deny. The flow
+`retris-operators` group; policy is re-checked per request, default-deny. The flow
 is fail-closed (AC13): an intent audit record is written **before** any `nft` exec
 (a failed intent write means zero invocations), lockout sources (own addresses,
 current SSH peers, loopback/link-local/multicast/reserved) are refused, every step
@@ -219,11 +219,11 @@ is read-back verified, and a post-apply audit failure rolls the element back.
 
 ```sh
 # Block 203.0.113.7 -> tcp/22 for 1h (default), with audit reason
-cargo run -p nexora-cli -- block --socket /run/nexora/ipc.sock \
+cargo run -p retris-cli -- block --socket /run/retris/ipc.sock \
   --source 203.0.113.7 --protocol tcp --port 22 --reason "brute force incident"
 
 # Remove it early (element must exist; --duration 60..86400 on apply only)
-cargo run -p nexora-cli -- unblock --socket /run/nexora/ipc.sock \
+cargo run -p retris-cli -- unblock --socket /run/retris/ipc.sock \
   --source 203.0.113.7 --protocol tcp --port 22 --reason "false positive"
 ```
 
@@ -252,9 +252,9 @@ cargo build --workspace
 ## Developing
 
 ```sh
-cargo run -p nexora-cli -- --version
-cargo run -p nexora-cli -- --help
-cargo run -p nexorad
+cargo run -p retris-cli -- --version
+cargo run -p retris-cli -- --help
+cargo run -p retrisd
 ```
 
 Continuous integration runs the same four checks (format, Clippy,

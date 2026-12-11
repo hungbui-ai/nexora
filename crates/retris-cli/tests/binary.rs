@@ -1,4 +1,4 @@
-//! Integration tests for the `nexora-cli` binary (TASK-003, TASK-005,
+//! Integration tests for the `retris-cli` binary (TASK-003, TASK-005,
 //! TASK-007).
 //!
 //! These tests run the actual compiled binary as a subprocess and
@@ -6,7 +6,7 @@
 //! the approved TASK-003 and TASK-005 specifications describe. They
 //! complement the unit tests for the pure `parse()` function in
 //! `src/main.rs`, which perform no I/O, and the parser unit tests
-//! in `nexora-core`.
+//! in `retris-core`.
 
 use std::fs;
 use std::io::Write;
@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 const EXPECTED_ERROR: &str = "error: invalid arguments\n\
-                               Usage: nexora-cli [--version|--help|detect-ssh-brute-force --log <path>|report-host-exposure|report-host-exposure-summary [--top N]|block --socket <path> --source <ipv4> --protocol <tcp|udp> --port <n> [--duration <secs>] [--reason <text>]|unblock --socket <path> --source <ipv4> --protocol <tcp|udp> --port <n> [--reason <text>]]\n";
+                               Usage: retris-cli [--version|--help|detect-ssh-brute-force --log <path>|report-host-exposure|report-host-exposure-summary [--top N]|block --socket <path> --source <ipv4> --protocol <tcp|udp> --port <n> [--duration <secs>] [--reason <text>]|unblock --socket <path> --source <ipv4> --protocol <tcp|udp> --port <n> [--reason <text>]]\n";
 
 const EXPECTED_LIMITS_ERROR: &str = "error: socket inventory exceeds limits\n";
 
@@ -45,14 +45,14 @@ fn run_with(args: &[&str], proc_root: Option<&Path>, cwd: Option<&Path>) -> Outp
     // only; it covers the `Command::new` and `.output()` calls in
     // this statement and nothing else. The second permitted
     // suppression is the pre-existing TASK-003 spawn site in
-    // `crates/nexorad/tests/binary.rs` (D-007-09 amendment).
+    // `crates/retrisd/tests/binary.rs` (D-007-09 amendment).
     #[allow(clippy::disallowed_methods)]
-    let output = Command::new(env!("CARGO_BIN_EXE_nexora-cli"))
+    let output = Command::new(env!("CARGO_BIN_EXE_retris-cli"))
         .args(args)
-        .env("NEXORA_TEST_PROC_ROOT", proc_root.unwrap_or(Path::new("")))
+        .env("RETRIS_TEST_PROC_ROOT", proc_root.unwrap_or(Path::new("")))
         .current_dir(cwd.unwrap_or(Path::new(".")))
         .output()
-        .expect("failed to run nexora-cli binary");
+        .expect("failed to run retris-cli binary");
     output
 }
 
@@ -80,7 +80,7 @@ fn detect(fixture_name: &str) -> Output {
 /// A fresh temporary directory unique to this test process.
 /// Removed by the caller when the test is done.
 fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("nexora-task-005-{}-{}", tag, std::process::id()));
+    let dir = std::env::temp_dir().join(format!("retris-task-005-{}-{}", tag, std::process::id()));
     fs::create_dir_all(&dir).expect("failed to create temp dir");
     dir
 }
@@ -97,7 +97,7 @@ impl TempDir007 {
     fn new(tag: &str) -> Self {
         let n = TEMP_007_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
-            "nexora-task-007-{}-{}-{}",
+            "retris-task-007-{}-{}-{}",
             tag,
             std::process::id(),
             n
@@ -175,19 +175,19 @@ fn tcp_listen_line(local: &str, port: u16, uid: u32, field9: u32, inode: u64) ->
 
 #[test]
 fn version_long_flag() {
-    assert_output(&run(&["--version"]), "nexora-cli 0.1.0\n", "", 0);
+    assert_output(&run(&["--version"]), "retris-cli 0.1.0\n", "", 0);
 }
 
 #[test]
 fn version_short_flag() {
-    assert_output(&run(&["-V"]), "nexora-cli 0.1.0\n", "", 0);
+    assert_output(&run(&["-V"]), "retris-cli 0.1.0\n", "", 0);
 }
 
 #[test]
 fn help_long_flag() {
     assert_output(
         &run(&["--help"]),
-        "Usage: nexora-cli [--version|--help|detect-ssh-brute-force --log <path>|report-host-exposure|report-host-exposure-summary [--top N]|block --socket <path> --source <ipv4> --protocol <tcp|udp> --port <n> [--duration <secs>] [--reason <text>]|unblock --socket <path> --source <ipv4> --protocol <tcp|udp> --port <n> [--reason <text>]]\n",
+        "Usage: retris-cli [--version|--help|detect-ssh-brute-force --log <path>|report-host-exposure|report-host-exposure-summary [--top N]|block --socket <path> --source <ipv4> --protocol <tcp|udp> --port <n> [--duration <secs>] [--reason <text>]|unblock --socket <path> --source <ipv4> --protocol <tcp|udp> --port <n> [--reason <text>]]\n",
         "",
         0,
     );
@@ -197,7 +197,7 @@ fn help_long_flag() {
 fn help_short_flag() {
     assert_output(
         &run(&["-h"]),
-        "Usage: nexora-cli [--version|--help|detect-ssh-brute-force --log <path>|report-host-exposure|report-host-exposure-summary [--top N]|block --socket <path> --source <ipv4> --protocol <tcp|udp> --port <n> [--duration <secs>] [--reason <text>]|unblock --socket <path> --source <ipv4> --protocol <tcp|udp> --port <n> [--reason <text>]]\n",
+        "Usage: retris-cli [--version|--help|detect-ssh-brute-force --log <path>|report-host-exposure|report-host-exposure-summary [--top N]|block --socket <path> --source <ipv4> --protocol <tcp|udp> --port <n> [--duration <secs>] [--reason <text>]|unblock --socket <path> --source <ipv4> --protocol <tcp|udp> --port <n> [--reason <text>]]\n",
         "",
         0,
     );
@@ -326,7 +326,7 @@ fn detect_missing_file_is_internal_error() {
         &run(&[
             "detect-ssh-brute-force",
             "--log",
-            "/nonexistent/nexora-task-005-missing.log",
+            "/nonexistent/retris-task-005-missing.log",
         ]),
         "",
         EXPECTED_READ_ERROR,

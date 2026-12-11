@@ -1,7 +1,7 @@
 # CI Gate Procedure
 
-This document describes the contributor gate for Nexora's Rust workspace.
-It is maintained in the Nexora repository as part of TASK-002.
+This document describes the contributor gate for Retris's Rust workspace.
+It is maintained in the Retris repository as part of TASK-002.
 
 ## Before opening a pull request
 

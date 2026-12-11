@@ -1,9 +1,9 @@
 [package]
-name = "nexora-core"
+name = "retris-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Shared core library for Nexora (bootstrap: version and identifier only)"
+description = "Shared core library for Retris (bootstrap: version and identifier only)"
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }

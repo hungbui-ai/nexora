@@ -1,7 +1,7 @@
-//! Shared error and result contracts for Nexora (TASK-003).
+//! Shared error and result contracts for Retris (TASK-003).
 //!
-//! One minimal, std-only error type shared by `nexora-core`,
-//! `nexorad`, and `nexora-cli`. The core exposes numeric exit codes;
+//! One minimal, std-only error type shared by `retris-core`,
+//! `retrisd`, and `retris-cli`. The core exposes numeric exit codes;
 //! each binary translates them to its process exit code at its
 //! single exit point.
 //!
@@ -39,7 +39,7 @@ impl ErrorKind {
     }
 }
 
-/// A Nexora error: a kind plus a user-facing message.
+/// A Retris error: a kind plus a user-facing message.
 ///
 /// User-facing output uses [`std::fmt::Display`], which renders the
 /// message only. `Debug` is never printed to a user.
@@ -98,7 +98,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// Shared result type for fallible functions that can fail with a
-/// Nexora [`Error`].
+/// Retris [`Error`].
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(test)]

@@ -30,7 +30,7 @@
 <strong>Status:</strong> Draft — Q1–Q4 đã chốt theo phương án an toàn/dễ sửa nhất (2026-12-09), chờ review trước khi code</p>
 
 <div class="box">
-<strong>One-liner:</strong> <code>nexorad</code> phát delta events (<code>connection_opened</code>/<code>connection_closed</code>)
+<strong>One-liner:</strong> <code>retrisd</code> phát delta events (<code>connection_opened</code>/<code>connection_closed</code>)
 thay vì lặp lại <code>policy_match</code> mỗi vòng cho cùng socket, đồng thời enforce hai cap TASK-009 còn nợ:
 LRU window 10,000 connections và per-scan output 1 MiB. Std-only, không thêm dependency.
 </div>
@@ -41,7 +41,7 @@ LRU window 10,000 connections và per-scan output 1 MiB. Std-only, không thêm 
       1 giờ với interval 30s sinh 120 <code>policy_match</code> giống hệt nhau. SIEM nhận nhiễu, khó trả lời
       "socket này xuất hiện lúc nào / biến mất lúc nào".</li>
   <li><b>Nợ spec TASK-009 (ponytail đã ghi nhận):</b> LRU window 10,000 và per-scan output cap 1 MiB được
-      hứa trong spec nhưng chưa enforce (<code>crates/nexora-core/src/monitor.rs:18</code>, README honesty note).
+      hứa trong spec nhưng chưa enforce (<code>crates/retris-core/src/monitor.rs:18</code>, README honesty note).
       Hiện chỉ có caps của TASK-007 bound mỗi scan — đủ chặn OOM trong 1 vòng, nhưng cửa sổ theo dõi
       liên-scan (delta tracker) vẫn cần trần riêng để không phình vô hạn nếu nâng caps sau này.</li>
   <li><b>Không có tín hiệu sinh/tử:</b> socket đóng không để lại dấu vết trong JSONL; analyst phải diff thủ công
@@ -124,7 +124,7 @@ vì sai ngữ nghĩa với beacon và phải sửa engine mà không có lợi �
   <tr><th>Item</th><th>Giới hạn</th></tr>
   <tr><td>Window cap</td><td>10,000 keys (đặt tên <code>MAX_TRACKED_CONNECTIONS</code>, cạnh các hằng caps của TASK-007 trong <code>monitor.rs</code>); evict theo <code>last_seen</code> cũ nhất, tie-break key tăng dần</td></tr>
   <tr><td>Output cap</td><td>1 MiB/scan (<code>MAX_REPORT_BYTES</code> sẵn có); đếm trên bytes thực ghi của scan (kể cả <code>\n</code>); chạm cap → bỏ phần còn lại, 1 dòng warning stderr. Không cắt nửa event.</td></tr>
-  <tr><td>State</td><td>In-memory trong <code>nexorad</code>; core cung cấp tracker thuần (không I/O) để unit-test không cần đọc <code>/proc</code></td></tr>
+  <tr><td>State</td><td>In-memory trong <code>retrisd</code>; core cung cấp tracker thuần (không I/O) để unit-test không cần đọc <code>/proc</code></td></tr>
   <tr><td>Scan failure</td><td>Scan lỗi (tạm thời) thì <b>không</b> tính là "mọi socket đã đóng": giữ nguyên tracker, không emit <code>closed</code>, retry vòng sau (như hành vi hiện tại)</td></tr>
   <tr><td>Ordering</td><td>Mọi output deterministic: sort theo connection key (<code>BTreeMap</code>), không phụ thuộc hash order</td></tr>
   <tr><td>Deps</td><td>Không thêm. Timestamp dùng hàm ISO-8601 sẵn có trong <code>monitor.rs</code></td></tr>
@@ -191,12 +191,12 @@ SIEM có heartbeat + biết daemon còn sống mà không cần phân tích vắ
 
 <h2>Implementation Plan</h2>
 <ol>
-  <li><b>PR-A:</b> <code>nexora-core/src/monitor.rs</code> — <code>ConnectionTracker</code> thuần (key, <code>last_seen</code>, snapshot context):
+  <li><b>PR-A:</b> <code>retris-core/src/monitor.rs</code> — <code>ConnectionTracker</code> thuần (key, <code>last_seen</code>, snapshot context):
       <code>observe(scan: &amp;[ConnectionEntry], now: u64) -&gt; Delta { opened, closed }</code>, LRU evict ở <code>MAX_TRACKED_CONNECTIONS</code>,
       unit tests (baseline, opened/closed, evict-không-emit-closed, inode tái sử dụng). Xoá <code>ponytail:</code> comment ở đầu file khi cap được enforce.</li>
-  <li><b>PR-B:</b> <code>nexorad/src/main.rs</code> — nuôi tracker mỗi vòng scan thành công; emit theo thứ tự closed → opened → policy_match
+  <li><b>PR-B:</b> <code>retrisd/src/main.rs</code> — nuôi tracker mỗi vòng scan thành công; emit theo thứ tự closed → opened → policy_match
       (listen/không-đếm chỉ trên opened; outbound-đếm trên toàn bộ tập); áp output cap 1 MiB/scan + warning 1 lần;
-      thêm <code>scan_summary</code> mỗi scan thành công (Q2). Cập nhật integration tests trong <code>crates/nexorad/tests/binary.rs</code>:
+      thêm <code>scan_summary</code> mỗi scan thành công (Q2). Cập nhật integration tests trong <code>crates/retrisd/tests/binary.rs</code>:
       fixture 2-scan liên tiếp chứng minh không trùng lặp.</li>
   <li><b>PR-C:</b> README (bỏ honesty note ponytail, thêm delta events + heuristic inode vào mục TASK-009, thêm mục TASK-010),
       cập nhật test cũ assert emit-lặp, chạy đủ CI gate 4 lệnh.</li>
