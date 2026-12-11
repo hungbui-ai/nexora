@@ -25,6 +25,9 @@ use retris_core::{
     ConnectionEntry, ConnectionTracker, DaemonConfig, Delta, Error, JsonlContext, JsonlEvent,
     PolicyEngine, PolicyMatch, Result, ScanResult, ScanSummary, MAX_SCAN_OUTPUT_BYTES,
 };
+use retrisd::ssh_journal::{
+    AuditSink, PollOutcome, SshJournalConfig, SshJournalMonitor, PROD_JOURNALCTL_PATH,
+};
 
 mod ipc;
 
@@ -75,7 +78,8 @@ fn run(args: &[String]) -> Result<()> {
 
     // Run daemon loop with signal handling
     let mut output = output;
-    let result = run_daemon_loop(&config, &engine, &mut output);
+    let mut ssh_monitor = build_ssh_monitor(&config)?;
+    let result = run_daemon_loop(&config, &engine, &mut output, &mut ssh_monitor);
     flush_output(&mut output);
 
     match result {
@@ -203,11 +207,58 @@ fn source_root() -> std::path::PathBuf {
     std::path::PathBuf::from("/proc")
 }
 
+/// Scan interval for this run. Production: the configured interval.
+/// Debug test seam: `RETRIS_TEST_SCAN_INTERVAL_MS` shortens the cycle
+/// so integration tests can observe more than one poll.
+fn poll_interval(config: &DaemonConfig) -> Duration {
+    #[cfg(debug_assertions)]
+    if let Ok(value) = env::var("RETRIS_TEST_SCAN_INTERVAL_MS") {
+        if let Ok(ms) = value.parse::<u64>() {
+            if ms > 0 && ms <= 3_600_000 {
+                return Duration::from_millis(ms);
+            }
+        }
+    }
+    Duration::from_secs(config.scan_interval_secs)
+}
+
+/// Builds the TASK-013 SSH journal monitor when the administrator
+/// enabled it. Disabled (the default) means no subprocess is ever
+/// spawned and the cursor file is never touched.
+fn build_ssh_monitor(config: &DaemonConfig) -> Result<Option<SshJournalMonitor>> {
+    if !config.ssh_journal_enabled {
+        return Ok(None);
+    }
+    let cursor_path = config
+        .ssh_cursor_path
+        .clone()
+        .ok_or_else(|| Error::usage("ssh cursor path required"))?;
+    let journalctl_path = config
+        .journalctl_path
+        .clone()
+        .unwrap_or_else(|| PROD_JOURNALCTL_PATH.to_string());
+    let ssh_config = SshJournalConfig::new(journalctl_path, cursor_path);
+    ssh_config.validate().map_err(Error::usage)?;
+    Ok(Some(SshJournalMonitor::new(ssh_config)))
+}
+
+/// Adapts the daemon's audit output to the SSH journal sink. Audit
+/// writes never pass through the per-scan output cap (same rule as
+/// TASK-011 audit events).
+struct SshAuditSink<'a>(&'a mut Output);
+
+impl AuditSink for SshAuditSink<'_> {
+    fn write_audit_line(&mut self, line: &str) -> std::io::Result<()> {
+        write_event(self.0, line).map_err(|_| std::io::Error::other("audit write failed"))
+    }
+}
+
 /// Daemon loop with periodic scanning and signal handling.
 fn run_daemon_loop(
     config: &DaemonConfig,
     engine: &PolicyEngine,
     output: &mut Output,
+    ssh_monitor: &mut Option<SshJournalMonitor>,
 ) -> Result<()> {
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_clone = shutdown.clone();
@@ -223,7 +274,7 @@ fn run_daemon_loop(
     // TASK-010: cross-scan delta. Only successful scans feed the tracker;
     // a failed scan leaves it untouched (not "everything closed").
     let mut tracker = ConnectionTracker::new();
-    let interval = Duration::from_secs(config.scan_interval_secs);
+    let interval = poll_interval(config);
 
     loop {
         if shutdown.load(Ordering::SeqCst) {
@@ -264,6 +315,21 @@ fn run_daemon_loop(
         }
         if truncated {
             eprintln!("warning: scan output truncated");
+        }
+
+        // TASK-013: one SSH journal poll per cycle. Detection only —
+        // the monitor never reaches the firewall apply path (AC3).
+        // A failure is already audited by the monitor; the scan loop
+        // continues either way.
+        if let Some(monitor) = ssh_monitor.as_mut() {
+            let mut sink = SshAuditSink(&mut *output);
+            let outcome = monitor.poll_once(&mut sink);
+            if matches!(
+                outcome,
+                PollOutcome::Unavailable | PollOutcome::AuditWriteFailed
+            ) {
+                eprintln!("warning: ssh journal poll incomplete");
+            }
         }
 
         // Sleep until next interval in chunks so shutdown is observed

@@ -56,6 +56,20 @@ pub struct DaemonConfig {
     /// fake-harness stub path.
     #[serde(default)]
     pub nft_path: Option<String>,
+    /// Enables the SSH journal poll loop (TASK-013). Default false:
+    /// detection-only deployments opt in, and no subprocess is spawned
+    /// unless the administrator asks for it.
+    #[serde(default)]
+    pub ssh_journal_enabled: bool,
+    /// Absolute `journalctl` path for the SSH journal poll (TASK-013).
+    /// Default `/usr/bin/journalctl`; PATH is never consulted. Tests
+    /// inject a fake-journalctl stub path.
+    #[serde(default)]
+    pub journalctl_path: Option<String>,
+    /// Daemon-owned SSH journal cursor file (TASK-013). Required when
+    /// `ssh_journal_enabled` is true.
+    #[serde(default)]
+    pub ssh_cursor_path: Option<String>,
 }
 
 fn default_scan_interval() -> u64 {
@@ -72,6 +86,9 @@ impl DaemonConfig {
         }
         if self.rules_path.is_empty() {
             return Err(Error::usage("rules path required"));
+        }
+        if self.ssh_journal_enabled && self.ssh_cursor_path.is_none() {
+            return Err(Error::usage("ssh cursor path required"));
         }
         Ok(())
     }
@@ -1265,6 +1282,9 @@ mod tests {
             ipc_socket_path: None,
             firewall_control_enabled: false,
             nft_path: None,
+            ssh_journal_enabled: false,
+            journalctl_path: None,
+            ssh_cursor_path: None,
         };
         assert!(config.validate().is_ok());
     }
@@ -1278,6 +1298,9 @@ mod tests {
             ipc_socket_path: None,
             firewall_control_enabled: false,
             nft_path: None,
+            ssh_journal_enabled: false,
+            journalctl_path: None,
+            ssh_cursor_path: None,
         };
         let err = config.validate().unwrap_err();
         assert_eq!(err.kind(), crate::error::ErrorKind::Usage);
@@ -1292,6 +1315,9 @@ mod tests {
             ipc_socket_path: None,
             firewall_control_enabled: false,
             nft_path: None,
+            ssh_journal_enabled: false,
+            journalctl_path: None,
+            ssh_cursor_path: None,
         };
         let err = config.validate().unwrap_err();
         assert_eq!(err.kind(), crate::error::ErrorKind::Usage);

@@ -23,7 +23,9 @@ Open-source Linux-first security agent and local security engine for Retris.
 - `crates/retrisd` — continuous monitoring daemon. Scans `/proc/net`
   tables for listening and outbound connections, evaluates YAML policy
   rules, emits JSONL events to stdout or file. Supports configurable
-  interval (10–3600s), SIGTERM graceful shutdown.
+  interval (10–3600s), SIGTERM graceful shutdown. Also polls the
+  systemd journal for live SSH auth failures (TASK-013, off by
+  default, detection-only).
 - `crates/retris-cli` — CLI binary. Supports `--version` (`-V`),
   `--help` (`-h`), `detect-ssh-brute-force --log <path>` (TASK-005),
   `report-host-exposure` (TASK-007), and `report-host-exposure-summary [--top N]` (TASK-008).
@@ -233,6 +235,69 @@ Removing a missing element is a clean audited failure. Replies are fixed strings
 Audit events (`firewall_applied_intent`, `firewall_applied`, `firewall_removed_intent`,
 `firewall_removed`, `firewall_expired`, `firewall_failed`) carry `actor_uid`, source,
 protocol, port, and duration in the JSONL stream. See `docs/spec-task-011.html`.
+
+## Live SSH auth events (TASK-013, detection-only)
+
+Continuous, daemon-side SSH authentication monitoring. The daemon polls the systemd
+journal through a `journalctl` subprocess and writes one `ssh_auth_event` per failed
+SSH password attempt to the same JSONL audit stream as TASK-009/010/011.
+
+**Off by default** — no subprocess is spawned and no cursor file is touched unless the
+administrator opts in:
+
+```yaml
+ssh_journal_enabled: true
+ssh_cursor_path: "/var/lib/retris/ssh_cursor"   # daemon-owned, 0600, required when enabled
+journalctl_path: "/usr/bin/journalctl"          # optional, default; PATH never consulted
+```
+
+Capability and limits, stated exactly:
+
+- **Detection only.** An `ssh_auth_event` never reaches the TASK-011 firewall apply
+  function: there is no code path from the poll loop, the parser, or a policy match to
+  it. Blocking stays operator-explicit (`block`/`unblock`).
+- **Fedora/systemd-first.** A host without a readable systemd journal (or without the
+  binary) fails closed: one `ssh_source_unavailable` event on the transition, no auth
+  events, and the scan loop keeps running. Widening to other platforms needs an owner
+  decision.
+- **Unprivileged.** The daemon never requires uid 0 or `CAP_DAC_READ_SEARCH`. Where the
+  host gates the journal, the administrator adds the daemon account to the
+  `systemd-journal` group (or grants an equivalent journal read ACL) — a provisioning
+  step this software does not perform.
+- **At-least-once, not exactly-once.** The cursor advances only after the batch's JSONL
+  writes succeed. An audit-write or cursor-write failure leaves the cursor unadvanced
+  and the record is replayed next cycle, so duplicates are possible and silent loss is
+  not. Failure is also reported on stderr (bounded, sanitized).
+- **Gaps are audited, not hidden.** If the cursor's record no longer exists (journal
+  rotated or vacuumed), the daemon emits `ssh_cursor_gap`, discards the cursor, and
+  reseeds at the tail. Records inside the gap are lost — the loss is recorded, the data
+  is not recovered. A corrupt cursor file emits `ssh_cursor_corrupt` and reseeds.
+- **First run never backfills.** Only the journal tail's `__CURSOR` is persisted;
+  nothing is emitted and no history is read. TASK-005's offline report covers history.
+- **Bounded.** Per poll: 1 MiB of journal output and 1,000 auth events; a cut emits
+  `ssh_poll_truncated` with `dropped_count` and the cursor stops at the last emitted
+  record. Each record is capped at 1 MiB; records that do not parse are counted, never
+  emitted.
+- **Minimal collection.** Only `source_ipv4`, `result_class` (`failed_password` /
+  `invalid_user`), and `identifier` (`sshd` / `sshd-session`) are carried. Usernames are
+  parsed past and never stored or emitted; no raw log line is written. `Accepted`
+  (successful-login) records are out of scope and never emitted.
+
+```json
+{"timestamp":"2026-12-11T00:00:00Z","event_type":"ssh_auth_event",
+ "context":{"source_ipv4":"203.0.113.7","result_class":"failed_password","identifier":"sshd"}}
+```
+
+Lifecycle events (on transitions only, never per poll): `ssh_source_unavailable`
+(sanitized `reason` class), `ssh_source_available`, `ssh_cursor_gap`,
+`ssh_cursor_corrupt`, `ssh_cursor_write_failed`, `ssh_poll_truncated`.
+
+The cursor-gap mechanism is pinned by a real-journal probe
+(`crates/retrisd/tests/ssh_journal_vacuum.rs`, run on Fedora 44 / systemd 259):
+`journalctl --after-cursor` exits 0 on a vanished cursor and silently starts at the
+oldest surviving entry, so the daemon detects the gap with an explicit cursor
+resolvability read instead. The probe skips itself where the journal is unreadable, so
+the Ubuntu CI job stays green.
 
 ## Building
 
