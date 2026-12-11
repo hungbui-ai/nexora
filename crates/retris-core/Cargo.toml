@@ -5,6 +5,12 @@ edition.workspace = true
 license.workspace = true
 description = "Shared core library for Retris (bootstrap: version and identifier only)"
 
+[features]
+# Synthetic SSH journal fixtures (TASK-013). Test-only: the module is
+# compiled for this crate's own tests and for the `retrisd` integration
+# tests, and never for a release build.
+test-fixtures = []
+
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_yaml = "0.9"
