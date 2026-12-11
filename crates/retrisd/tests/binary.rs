@@ -1,4 +1,4 @@
-//! Integration tests for the `nexorad` binary (TASK-009).
+//! Integration tests for the `retrisd` binary (TASK-009).
 //!
 //! These tests run the actual compiled binary as a subprocess and
 //! assert its exact stdout, stderr, and exit code.
@@ -14,16 +14,16 @@ use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
-const CARGO_BIN_EXE_NEXORAD: &str = env!("CARGO_BIN_EXE_nexorad");
+const CARGO_BIN_EXE_RETRISD: &str = env!("CARGO_BIN_EXE_retrisd");
 
 fn run_with_timeout(args: &[&str], timeout: Duration) -> Output {
     #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
-    let mut child = Command::new(CARGO_BIN_EXE_NEXORAD)
+    let mut child = Command::new(CARGO_BIN_EXE_RETRISD)
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("failed to run nexorad binary");
+        .expect("failed to run retrisd binary");
 
     // Simple timeout implementation using thread sleep and try_wait
     let start = std::time::Instant::now();
@@ -134,7 +134,7 @@ fn remove_ssh_line(root: &std::path::Path) {
 }
 
 fn create_test_files() -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
-    let temp_dir = std::env::temp_dir().join(format!("nexora_test_{}", std::process::id()));
+    let temp_dir = std::env::temp_dir().join(format!("retris_test_{}", std::process::id()));
     fs::create_dir_all(&temp_dir).unwrap();
 
     let config_path = temp_dir.join("config.yaml");
@@ -214,7 +214,7 @@ fn missing_config_file_is_usage_error() {
 
 #[test]
 fn invalid_config_format_is_usage_error() {
-    let temp_dir = std::env::temp_dir().join(format!("nexora_test_invalid_{}", std::process::id()));
+    let temp_dir = std::env::temp_dir().join(format!("retris_test_invalid_{}", std::process::id()));
     fs::create_dir_all(&temp_dir).unwrap();
     let config_path = temp_dir.join("config.yaml");
     fs::write(&config_path, "invalid: yaml: [").unwrap();
@@ -229,7 +229,7 @@ fn invalid_config_format_is_usage_error() {
 #[test]
 fn missing_rules_file_is_usage_error() {
     let temp_dir =
-        std::env::temp_dir().join(format!("nexora_test_missing_rules_{}", std::process::id()));
+        std::env::temp_dir().join(format!("retris_test_missing_rules_{}", std::process::id()));
     fs::create_dir_all(&temp_dir).unwrap();
     let config_path = temp_dir.join("config.yaml");
     let rules_path = temp_dir.join("missing.yaml");
@@ -257,7 +257,7 @@ fn fixture_proc_root() -> std::path::PathBuf {
 /// Integration test: daemon with fixture /proc tree emits expected JSONL events
 #[test]
 fn fixture_daemon_emits_policy_matches() {
-    let temp_dir = std::env::temp_dir().join(format!("nexora_fixture_test_{}", std::process::id()));
+    let temp_dir = std::env::temp_dir().join(format!("retris_fixture_test_{}", std::process::id()));
     fs::create_dir_all(&temp_dir).unwrap();
 
     let config_path = temp_dir.join("config.yaml");
@@ -288,13 +288,13 @@ output_path: null
 "#;
     fs::write(&rules_path, rules).unwrap();
 
-    let mut child = Command::new(CARGO_BIN_EXE_NEXORAD)
+    let mut child = Command::new(CARGO_BIN_EXE_RETRISD)
         .args(["--config", config_path.to_str().unwrap()])
-        .env("NEXORA_TEST_PROC_ROOT", fixture_proc_root())
+        .env("RETRIS_TEST_PROC_ROOT", fixture_proc_root())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("failed to run nexorad binary");
+        .expect("failed to run retrisd binary");
 
     // Wait for one scan cycle (should be fast with fixture)
     std::thread::sleep(Duration::from_secs(2));
@@ -332,7 +332,7 @@ output_path: null
 #[test]
 fn fixture_daemon_matches_outbound_established() {
     let temp_dir =
-        std::env::temp_dir().join(format!("nexora_fixture_outbound_{}", std::process::id()));
+        std::env::temp_dir().join(format!("retris_fixture_outbound_{}", std::process::id()));
     fs::create_dir_all(&temp_dir).unwrap();
 
     let config_path = temp_dir.join("config.yaml");
@@ -363,13 +363,13 @@ output_path: null
     fs::write(&rules_path, rules).unwrap();
 
     #[allow(clippy::disallowed_types, clippy::disallowed_methods)]
-    let mut child = Command::new(CARGO_BIN_EXE_NEXORAD)
+    let mut child = Command::new(CARGO_BIN_EXE_RETRISD)
         .args(["--config", config_path.to_str().unwrap()])
-        .env("NEXORA_TEST_PROC_ROOT", fixture_proc_root())
+        .env("RETRIS_TEST_PROC_ROOT", fixture_proc_root())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("failed to run nexorad binary");
+        .expect("failed to run retrisd binary");
 
     std::thread::sleep(Duration::from_secs(2));
     let _ = child.kill();
@@ -405,7 +405,7 @@ output_path: null
 #[cfg(unix)]
 #[test]
 fn sigterm_graceful_shutdown_exit_zero() {
-    let temp_dir = std::env::temp_dir().join(format!("nexora_sigterm_test_{}", std::process::id()));
+    let temp_dir = std::env::temp_dir().join(format!("retris_sigterm_test_{}", std::process::id()));
     fs::create_dir_all(&temp_dir).unwrap();
 
     let config_path = temp_dir.join("config.yaml");
@@ -434,13 +434,13 @@ output_path: null
     )
     .unwrap();
 
-    let mut child = Command::new(CARGO_BIN_EXE_NEXORAD)
+    let mut child = Command::new(CARGO_BIN_EXE_RETRISD)
         .args(["--config", config_path.to_str().unwrap()])
-        .env("NEXORA_TEST_PROC_ROOT", fixture_proc_root())
+        .env("RETRIS_TEST_PROC_ROOT", fixture_proc_root())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("failed to run nexorad binary");
+        .expect("failed to run retrisd binary");
 
     // Give the daemon time for its first scan, then send a real SIGTERM.
     std::thread::sleep(Duration::from_secs(2));
@@ -464,7 +464,7 @@ output_path: null
 #[cfg(unix)]
 #[test]
 fn output_file_append_preserves_existing_history() {
-    let temp_dir = std::env::temp_dir().join(format!("nexora_append_test_{}", std::process::id()));
+    let temp_dir = std::env::temp_dir().join(format!("retris_append_test_{}", std::process::id()));
     fs::create_dir_all(&temp_dir).unwrap();
 
     let config_path = temp_dir.join("config.yaml");
@@ -502,13 +502,13 @@ output_path: "{}"
 
     // Two daemon runs against the same output file; SIGTERM-stop each.
     for run in 1..=2 {
-        let mut child = Command::new(CARGO_BIN_EXE_NEXORAD)
+        let mut child = Command::new(CARGO_BIN_EXE_RETRISD)
             .args(["--config", config_path.to_str().unwrap()])
-            .env("NEXORA_TEST_PROC_ROOT", fixture_proc_root())
+            .env("RETRIS_TEST_PROC_ROOT", fixture_proc_root())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .expect("failed to run nexorad binary");
+            .expect("failed to run retrisd binary");
 
         std::thread::sleep(Duration::from_secs(2));
         send_signal(child.id(), "TERM");
@@ -540,7 +540,7 @@ output_path: "{}"
 fn output_file_created_with_mode_600() {
     use std::os::unix::fs::PermissionsExt;
 
-    let temp_dir = std::env::temp_dir().join(format!("nexora_mode600_test_{}", std::process::id()));
+    let temp_dir = std::env::temp_dir().join(format!("retris_mode600_test_{}", std::process::id()));
     fs::create_dir_all(&temp_dir).unwrap();
 
     let config_path = temp_dir.join("config.yaml");
@@ -573,13 +573,13 @@ output_path: "{}"
     )
     .unwrap();
 
-    let mut child = Command::new(CARGO_BIN_EXE_NEXORAD)
+    let mut child = Command::new(CARGO_BIN_EXE_RETRISD)
         .args(["--config", config_path.to_str().unwrap()])
-        .env("NEXORA_TEST_PROC_ROOT", fixture_proc_root())
+        .env("RETRIS_TEST_PROC_ROOT", fixture_proc_root())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("failed to run nexorad binary");
+        .expect("failed to run retrisd binary");
 
     std::thread::sleep(Duration::from_secs(2));
     send_signal(child.id(), "TERM");
@@ -604,7 +604,7 @@ output_path: "{}"
 #[test]
 fn scan_failure_does_not_exit_daemon() {
     let temp_dir =
-        std::env::temp_dir().join(format!("nexora_scanfail_test_{}", std::process::id()));
+        std::env::temp_dir().join(format!("retris_scanfail_test_{}", std::process::id()));
     fs::create_dir_all(&temp_dir).unwrap();
 
     let config_path = temp_dir.join("config.yaml");
@@ -635,13 +635,13 @@ output_path: null
 
     // Nonexistent proc root: every scan fails.
     let bad_root = temp_dir.join("no-such-proc");
-    let mut child = Command::new(CARGO_BIN_EXE_NEXORAD)
+    let mut child = Command::new(CARGO_BIN_EXE_RETRISD)
         .args(["--config", config_path.to_str().unwrap()])
-        .env("NEXORA_TEST_PROC_ROOT", &bad_root)
+        .env("RETRIS_TEST_PROC_ROOT", &bad_root)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("failed to run nexorad binary");
+        .expect("failed to run retrisd binary");
 
     // Daemon must still be alive after the failed first scan.
     std::thread::sleep(Duration::from_secs(2));
@@ -679,7 +679,7 @@ output_path: null
 #[cfg(unix)]
 #[test]
 fn second_scan_of_unchanged_fixture_emits_no_delta() {
-    let temp_dir = std::env::temp_dir().join(format!("nexora_delta_test_{}", std::process::id()));
+    let temp_dir = std::env::temp_dir().join(format!("retris_delta_test_{}", std::process::id()));
     fs::create_dir_all(&temp_dir).unwrap();
     let config_path = temp_dir.join("config.yaml");
     let rules_path = temp_dir.join("rules.yaml");
@@ -709,13 +709,13 @@ output_path: "{}"
     )
     .unwrap();
 
-    let mut child = Command::new(CARGO_BIN_EXE_NEXORAD)
+    let mut child = Command::new(CARGO_BIN_EXE_RETRISD)
         .args(["--config", config_path.to_str().unwrap()])
-        .env("NEXORA_TEST_PROC_ROOT", fixture_proc_root())
+        .env("RETRIS_TEST_PROC_ROOT", fixture_proc_root())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .expect("failed to run nexorad binary");
+        .expect("failed to run retrisd binary");
 
     // Two full scans: scan 1 at t≈0, scan 2 at t≈10s. Poll the file.
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
@@ -762,7 +762,7 @@ output_path: "{}"
 #[cfg(unix)]
 #[test]
 fn removed_socket_emits_connection_closed_once() {
-    let temp_dir = std::env::temp_dir().join(format!("nexora_closed_test_{}", std::process::id()));
+    let temp_dir = std::env::temp_dir().join(format!("retris_closed_test_{}", std::process::id()));
     fs::create_dir_all(&temp_dir).unwrap();
     let proc_copy = temp_dir.join("proc");
     copy_proc_tree(&fixture_proc_root(), &proc_copy);
@@ -795,13 +795,13 @@ output_path: "{}"
     )
     .unwrap();
 
-    let mut child = Command::new(CARGO_BIN_EXE_NEXORAD)
+    let mut child = Command::new(CARGO_BIN_EXE_RETRISD)
         .args(["--config", config_path.to_str().unwrap()])
-        .env("NEXORA_TEST_PROC_ROOT", &proc_copy)
+        .env("RETRIS_TEST_PROC_ROOT", &proc_copy)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .expect("failed to run nexorad binary");
+        .expect("failed to run retrisd binary");
 
     // Wait for scan 1's summary, then close the socket on disk, then wait
     // for scan 2's summary.
@@ -849,7 +849,7 @@ output_path: "{}"
 // TASK-011: operator temporary firewall block (stub-nft harness).
 //
 // The stub records every argv it receives (one line per call) in
-// `$NEXORA_TEST_NFT_LOG`, keeps elements in `$NEXORA_TEST_NFT_STATE`,
+// `$RETRIS_TEST_NFT_LOG`, keeps elements in `$RETRIS_TEST_NFT_STATE`,
 // and renders `list` output in the real `nft list` shape. The
 // daemon is pointed at it via config `nft_path`; CAP_NET_ADMIN and
 // the operator uid come from the debug-only test seams. No root,
@@ -858,23 +858,23 @@ output_path: "{}"
 
 #[cfg(unix)]
 const STUB_NFT: &str = r##"#!/bin/sh
-state=${NEXORA_TEST_NFT_STATE:?}
-log=${NEXORA_TEST_NFT_LOG:?}
-fail_add=${NEXORA_TEST_NFT_FAIL_ADD:-0}
-fail_delete=${NEXORA_TEST_NFT_FAIL_DELETE:-0}
+state=${RETRIS_TEST_NFT_STATE:?}
+log=${RETRIS_TEST_NFT_LOG:?}
+fail_add=${RETRIS_TEST_NFT_FAIL_ADD:-0}
+fail_delete=${RETRIS_TEST_NFT_FAIL_DELETE:-0}
 key="203.0.113.7 . tcp . 22"
 printf '%s\n' "$*" >> "$log"
 touch "$state"
 case "$*" in
-  "list table inet nexora"|"list set inet nexora blocked_pairs")
-    echo "table inet nexora {"
+  "list table inet retris"|"list set inet retris blocked_pairs")
+    echo "table inet retris {"
     echo "	set blocked_pairs {"
     echo "		type ipv4_addr . inet_proto . inet_service"
     if grep -q "^$key" "$state" 2>/dev/null; then
       echo "		elements = { $key timeout 59m59s }"
     fi
     echo "	}"
-    echo "	chain nexora_temporary {"
+    echo "	chain retris_temporary {"
     echo "		type filter hook input priority -10; policy accept;"
     if grep -q "^rule:" "$state" 2>/dev/null; then
       echo "		ip saddr . ip protocol . th dport @blocked_pairs drop"
@@ -882,16 +882,16 @@ case "$*" in
     echo "	}"
     echo "}"
     ;;
-  "add element inet nexora blocked_pairs { "*)
+  "add element inet retris blocked_pairs { "*)
     if [ "$fail_add" = "1" ]; then exit 1; fi
     grep -q "^$key" "$state" 2>/dev/null || printf '%s\n' "$key" >> "$state"
     ;;
-  "delete element inet nexora blocked_pairs { "*)
+  "delete element inet retris blocked_pairs { "*)
     if [ "$fail_delete" = "1" ]; then exit 1; fi
     grep -v "^$key\$" "$state" > "$state.tmp" 2>/dev/null || true
     mv "$state.tmp" "$state"
     ;;
-  "add rule inet nexora nexora_temporary "*)
+  "add rule inet retris retris_temporary "*)
     grep -q "^rule:" "$state" 2>/dev/null || printf 'rule:\n' >> "$state"
     ;;
   *) : ;;
@@ -923,7 +923,7 @@ struct FirewallFixture {
 
 #[cfg(unix)]
 fn firewall_fixture(tag: &str, stub: &str, enabled: bool) -> FirewallFixture {
-    let dir = std::env::temp_dir().join(format!("nexora_fw_{tag}_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("retris_fw_{tag}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let rules = dir.join("rules.yaml");
@@ -966,18 +966,18 @@ fn firewall_fixture(tag: &str, stub: &str, enabled: bool) -> FirewallFixture {
 
 #[cfg(unix)]
 fn spawn_firewall_daemon(fx: &FirewallFixture, authorized: bool) -> std::process::Child {
-    let mut cmd = Command::new(CARGO_BIN_EXE_NEXORAD);
+    let mut cmd = Command::new(CARGO_BIN_EXE_RETRISD);
     cmd.args(["--config", fx.config.to_str().unwrap()])
-        .env("NEXORA_TEST_PROC_ROOT", fixture_proc_root())
-        .env("NEXORA_TEST_CAP_NET_ADMIN", "1")
-        .env("NEXORA_TEST_NFT_STATE", &fx.state)
-        .env("NEXORA_TEST_NFT_LOG", &fx.log)
+        .env("RETRIS_TEST_PROC_ROOT", fixture_proc_root())
+        .env("RETRIS_TEST_CAP_NET_ADMIN", "1")
+        .env("RETRIS_TEST_NFT_STATE", &fx.state)
+        .env("RETRIS_TEST_NFT_LOG", &fx.log)
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     if authorized {
-        cmd.env("NEXORA_TEST_OPERATOR_UID", test_uid());
+        cmd.env("RETRIS_TEST_OPERATOR_UID", test_uid());
     }
-    cmd.spawn().expect("failed to run nexorad binary")
+    cmd.spawn().expect("failed to run retrisd binary")
 }
 
 #[cfg(unix)]
@@ -994,21 +994,21 @@ fn wait_for_socket(path: &std::path::Path) {
 
 #[cfg(unix)]
 fn cli_block(socket: &std::path::Path, remove: bool) -> Output {
-    // `CARGO_BIN_EXE_nexora-cli` only set in nexora-cli's own tests.
-    // `cargo test -p nexorad` doesn't build sibling binaries, so
+    // `CARGO_BIN_EXE_retris-cli` only set in retris-cli's own tests.
+    // `cargo test -p retrisd` doesn't build sibling binaries, so
     // build on demand when missing (CI runs workspace test after
     // fmt/clippy, same race). Cargo lock serializes concurrent builds.
-    let exe = std::env::var("CARGO_BIN_EXE_nexora-cli").unwrap_or_else(|_| {
+    let exe = std::env::var("CARGO_BIN_EXE_retris-cli").unwrap_or_else(|_| {
         let mut p = std::env::current_exe().unwrap();
         let cand;
         loop {
             p.pop();
             if p.ends_with("target") {
-                cand = p.join("debug").join("nexora-cli");
+                cand = p.join("debug").join("retris-cli");
                 break;
             }
             if p.as_os_str().is_empty() {
-                cand = std::path::PathBuf::from("target/debug/nexora-cli");
+                cand = std::path::PathBuf::from("target/debug/retris-cli");
                 break;
             }
         }
@@ -1016,7 +1016,7 @@ fn cli_block(socket: &std::path::Path, remove: bool) -> Output {
             // Find manifest dir (workspace root) by walking up from cwd/exe.
             let mut root = std::env::current_dir().unwrap_or_default();
             for _ in 0..6 {
-                if root.join("Cargo.toml").is_file() && root.join("crates/nexora-cli").is_dir() {
+                if root.join("Cargo.toml").is_file() && root.join("crates/retris-cli").is_dir() {
                     break;
                 }
                 if !root.pop() {
@@ -1024,7 +1024,7 @@ fn cli_block(socket: &std::path::Path, remove: bool) -> Output {
                 }
             }
             let _ = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
-                .args(["build", "-p", "nexora-cli"])
+                .args(["build", "-p", "retris-cli"])
                 .current_dir(&root)
                 .status();
         }
@@ -1044,7 +1044,7 @@ fn cli_block(socket: &std::path::Path, remove: bool) -> Output {
         "--reason",
         "test incident",
     ]);
-    cmd.output().expect("failed to run nexora-cli binary")
+    cmd.output().expect("failed to run retris-cli binary")
 }
 
 /// AC1/AC6/AC13: authorized apply → element + intent/applied

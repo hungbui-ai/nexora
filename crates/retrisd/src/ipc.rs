@@ -1,7 +1,7 @@
 //! Privileged IPC channel (TASK-011, D13-011).
 //!
 //! Filesystem Unix-domain socket, one length-framed request per
-//! connection (codec in `nexora-core::ipc`). The caller is
+//! connection (codec in `retris-core::ipc`). The caller is
 //! authenticated from the kernel (`SO_PEERCRED` at accept; body
 //! claims are never trusted) and authorized per request against
 //! daemon-held config policy, default-deny. The firewall flow is
@@ -22,11 +22,11 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use nexora_core::ipc::{
+use retris_core::ipc::{
     decode_request, encode_response, FirewallOp, OpResponse, Request, ACK_FAILED, ACK_INVALID,
     ACK_OK, MAX_REQUEST_BYTES,
 };
-use nexora_core::{
+use retris_core::{
     add_element_argv, delete_element_argv, ensure_chain_argv, ensure_rule_argv, ensure_set_argv,
     ensure_table_argv, list_set_argv, list_table_argv, listed_contains, listed_contains_triple,
     parse_listed_elements, parse_own_ipv4_addrs, table_has_enforcement_rule, validate_block,
@@ -39,7 +39,7 @@ use crate::{emit_audit, source_root, Output};
 /// Authorized-operator group (privilege-model PD12): its members
 /// plus root may connect; membership alone authorizes nothing —
 /// every request is still checked against policy.
-pub const OPERATOR_GROUP: &str = "nexora-operators";
+pub const OPERATOR_GROUP: &str = "retris-operators";
 
 /// Capability bit for CAP_NET_ADMIN in `/proc/self/status` CapEff.
 const CAP_NET_ADMIN_BIT: u64 = 1 << 12;
@@ -185,13 +185,13 @@ pub fn self_cap_eff(source_root: &Path) -> Option<u64> {
 /// ambient/file capability on the dedicated account). Without
 /// it every privileged operation is denied and audited.
 ///
-/// Debug-only test seam (same pattern as `NEXORA_TEST_PROC_ROOT`
-/// in `main.rs`): `NEXORA_TEST_CAP_NET_ADMIN=1` reports the
+/// Debug-only test seam (same pattern as `RETRIS_TEST_PROC_ROOT`
+/// in `main.rs`): `RETRIS_TEST_CAP_NET_ADMIN=1` reports the
 /// capability so stub-nft integration tests can exercise the
 /// apply path without root. Compiled out of release builds.
 pub fn has_net_admin(source_root: &Path) -> bool {
     #[cfg(debug_assertions)]
-    if std::env::var("NEXORA_TEST_CAP_NET_ADMIN").as_deref() == Ok("1") {
+    if std::env::var("RETRIS_TEST_CAP_NET_ADMIN").as_deref() == Ok("1") {
         return true;
     }
     self_cap_eff(source_root).is_some_and(|mask| mask & CAP_NET_ADMIN_BIT != 0)
@@ -200,7 +200,7 @@ pub fn has_net_admin(source_root: &Path) -> bool {
 /// Builds a daemon audit event with an empty (skipped) context.
 fn audit_event(event_type: &str, fw: FirewallContext) -> JsonlEvent {
     JsonlEvent {
-        timestamp: nexora_core::iso8601_pub(nexora_core::current_timestamp_pub()),
+        timestamp: retris_core::iso8601_pub(retris_core::current_timestamp_pub()),
         event_type: event_type.to_string(),
         rule_id: None,
         severity: None,
@@ -310,7 +310,7 @@ fn ensure_structure(nft_path: &Path) -> Result<(), ()> {
 fn lockout_context(root: &Path) -> LockoutContext {
     let mut ctx = LockoutContext::default();
     let mut udp_state = std::collections::BTreeMap::new();
-    if let Ok(scan) = nexora_core::scan_connections(root, &mut udp_state) {
+    if let Ok(scan) = retris_core::scan_connections(root, &mut udp_state) {
         for c in &scan.connections {
             if c.is_listen {
                 continue;
@@ -319,7 +319,7 @@ fn lockout_context(root: &Path) -> LockoutContext {
                 comm == "sshd" || comm.starts_with("sshd-") || comm.starts_with("sshd:")
             });
             if is_sshd {
-                if let nexora_core::SocketProtocol::Tcp | nexora_core::SocketProtocol::Tcp6 =
+                if let retris_core::SocketProtocol::Tcp | retris_core::SocketProtocol::Tcp6 =
                     c.protocol
                 {
                     if let std::net::IpAddr::V4(peer) = c.remote_addr {
@@ -630,12 +630,12 @@ fn handle_connection(
     };
     let groups = peer_groups(root, cred.pid);
     let group_file = std::fs::read_to_string("/etc/group").unwrap_or_default();
-    // Debug-only test seam (same pattern as `NEXORA_TEST_PROC_ROOT`):
-    // `NEXORA_TEST_OPERATOR_UID=<uid>` authorizes exactly that real
+    // Debug-only test seam (same pattern as `RETRIS_TEST_PROC_ROOT`):
+    // `RETRIS_TEST_OPERATOR_UID=<uid>` authorizes exactly that real
     // kernel uid so stub-nft integration tests run unprivileged.
     // Compiled out of release builds.
     #[cfg(debug_assertions)]
-    let test_uid_ok = std::env::var("NEXORA_TEST_OPERATOR_UID")
+    let test_uid_ok = std::env::var("RETRIS_TEST_OPERATOR_UID")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
         .is_some_and(|u| u == cred.uid);
@@ -724,7 +724,7 @@ mod tests {
 
     #[test]
     fn operator_group_authorization() {
-        let groups_file = "root:x:0:\nwheel:x:10:hung\nnexora-operators:x:990:hung,alice\n";
+        let groups_file = "root:x:0:\nwheel:x:10:hung\nretris-operators:x:990:hung,alice\n";
         let root = PeerCred {
             pid: 1,
             uid: 0,
@@ -780,17 +780,17 @@ mod tests {
 
     #[test]
     fn cap_eff_parsing() {
-        let status = "Name:\tnexorad\nCapEff:\t0000000000001000\n";
+        let status = "Name:\tretrisd\nCapEff:\t0000000000001000\n";
         assert_eq!(parse_cap_eff(status), Some(0x1000));
         assert!(parse_cap_eff(status).unwrap() & CAP_NET_ADMIN_BIT != 0);
-        let none = "Name:\tnexorad\nCapEff:\t0000000000000000\n";
+        let none = "Name:\tretrisd\nCapEff:\t0000000000000000\n";
         assert_eq!(parse_cap_eff(none), Some(0));
         assert!(parse_cap_eff("Name:\tx\n").is_none());
     }
 
     #[test]
     fn status_cap_parsing() {
-        let dir = std::env::temp_dir().join(format!("nexora-ipc-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("retris-ipc-test-{}", std::process::id()));
         let self_dir = dir.join("self");
         std::fs::create_dir_all(&self_dir).unwrap();
         std::fs::write(self_dir.join("status"), "CapEff:\t0000000000001000\n").unwrap();

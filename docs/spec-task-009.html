@@ -30,7 +30,7 @@
 <strong>Status:</strong> Draft — chờ review trước khi code</p>
 
 <div class="box">
-<strong>One-liner:</strong> <code>nexorad</code> chạy daemon nhẹ, quét định kỳ (host-exposure + outbound connections),
+<strong>One-liner:</strong> <code>retrisd</code> chạy daemon nhẹ, quét định kỳ (host-exposure + outbound connections),
 đánh giá policy rules, xuất JSONL events cho SIEM/SOAR. Zero external deps, std-only, eBPF-free.
 </div>
 
@@ -47,14 +47,14 @@ TASK-007/008 cho <em>snapshot</em> lúc chạy. Production cần:
 
 <h2>Goals</h2>
 <ol>
-  <li><code>nexorad</code> daemon: <code>nexora-daemon --config /etc/nexora/config.yaml</code></li>
+  <li><code>retrisd</code> daemon: <code>retris-daemon --config /etc/retris/config.yaml</code></li>
   <li>Quét định kỳ (configurable interval, default 30s):
     <ul>
       <li>Host-exposure inventory (reuse TASK-007 logic)</li>
       <li>Outbound connections: <code>/proc/net/tcp*</code> state <code>01</code> (ESTABLISHED), <code>/proc/net/udp*</code> active flows (heuristic: recent tx/rx)</li>
     </ul>
   </li>
-  <li>Policy engine: rules file <code>--rules /etc/nexora/rules.yaml</code>, mỗi rule match socket/connection → emit alert</li>
+  <li>Policy engine: rules file <code>--rules /etc/retris/rules.yaml</code>, mỗi rule match socket/connection → emit alert</li>
   <li>Output: JSONL lines stdout (hoặc file path), schema ổn định, có <code>timestamp</code>, <code>event_type</code>, <code>severity</code>, <code>context</code></li>
   <li>Graceful shutdown: SIGTERM → flush, exit 0</li>
 </ol>
@@ -138,7 +138,7 @@ TASK-007/008 cho <em>snapshot</em> lúc chạy. Production cần:
 
 <h2>Acceptance Criteria</h2>
 <ol>
-  <li><code>cargo run -p nexorad -- --config config.yaml</code> chạy foreground, log JSONL mỗi interval</li>
+  <li><code>cargo run -p retrisd -- --config config.yaml</code> chạy foreground, log JSONL mỗi interval</li>
   <li>SIGTERM → flush pending events, exit 0 trong &lt; 2s</li>
   <li>Config invalid (YAML parse error, missing field) → exit 2, stderr <code>error: invalid config</code></li>
   <li>Rules file missing/invalid → exit 2, stderr <code>error: invalid rules</code></li>
@@ -154,7 +154,7 @@ TASK-007/008 cho <em>snapshot</em> lúc chạy. Production cần:
 <h2>Open Questions (Resolved 2026-12-08)</h2>
 <ul>
   <li><em>Q1:</em> <strong>serde_yaml</strong> là external dep đầu tiên. <strong>Accepted</strong> — industry standard, <code>Cargo.lock</strong> pin version.</li>
-  <li><em>Q2:</em> Daemon config: file path flag <code>--config</code> required, env var <code>NEXORA_CONFIG</code> optional override. <strong>Accepted</strong>.</li>
+  <li><em>Q2:</em> Daemon config: file path flag <code>--config</code> required, env var <code>RETRIS_CONFIG</code> optional override. <strong>Accepted</strong>.</li>
   <li><em>Q3:</em> Output destination: stdout default, <code>--output</code> file path append, rotation external (logrotate). <strong>Accepted</strong>.</li>
   <li><em>Q4:</em> State persistence across restart? <strong>Không</strong> — in-memory window only, restart = fresh. <strong>Accepted</strong>.</li>
   <li><em>Q5:</em> UDP "active" heuristic đủ tốt? <strong>MVP dùng tx/rx queue delta</strong>, v2 có thể thêm netlink/conntrack. <strong>Accepted</strong>.</li>
@@ -162,14 +162,14 @@ TASK-007/008 cho <em>snapshot</em> lúc chạy. Production cần:
 
 <h2>Implementation Plan</h2>
 <ol>
-  <li><b>PR-A:</b> <code>nexora-core</code> — extract reusable scanner: <code>scan_listen()</code>, <code>scan_outbound()</code>, <code>ConnectionEntry</code>, <code>PolicyRule</code>, <code>PolicyEngine</code>, unit tests</li>
-  <li><b>PR-B:</b> <code>nexora-core</code> — <code>serde_yaml</code> dep, config structs, rules DSL parser, JSONL serializer</li>
-  <li><b>PR-C:</b> <code>nexorad</code> — daemon loop, signal handling, config/rules loading, periodic scan + eval + emit</li>
+  <li><b>PR-A:</b> <code>retris-core</code> — extract reusable scanner: <code>scan_listen()</code>, <code>scan_outbound()</code>, <code>ConnectionEntry</code>, <code>PolicyRule</code>, <code>PolicyEngine</code>, unit tests</li>
+  <li><b>PR-B:</b> <code>retris-core</code> — <code>serde_yaml</code> dep, config structs, rules DSL parser, JSONL serializer</li>
+  <li><b>PR-C:</b> <code>retrisd</code> — daemon loop, signal handling, config/rules loading, periodic scan + eval + emit</li>
   <li><b>PR-D:</b> Integration tests (fixture /proc tree + rules → assert JSONL), <code>README.md</code> update, CI</li>
 </ol>
 
 <p class="box warn">
-<strong>Breaking change:</strong> Thêm <code>serde_yaml</code> vào <code>nexora-core/Cargo.toml</code> — first external dependency.
+<strong>Breaking change:</strong> Thêm <code>serde_yaml</code> vào <code>retris-core/Cargo.toml</code> — first external dependency.
 Workspace policy cho phép nếu justified (Q1). Confirmed 2026-12-08.
 </p>
 

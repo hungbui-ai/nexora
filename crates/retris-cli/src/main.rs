@@ -1,4 +1,4 @@
-//! `nexora-cli` — Nexora command-line interface.
+//! `retris-cli` — Retris command-line interface.
 //!
 //! Supports `--version` / `-V`, `--help` / `-h`, the TASK-005
 //! subcommand `detect-ssh-brute-force --log <path>`, which prints a
@@ -19,18 +19,18 @@
 //!
 //! The detection subcommand owns I/O and presentation only: it
 //! opens and streams the file line by line (never loading the whole
-//! file into memory), feeds each line to the `nexora-core`
+//! file into memory), feeds each line to the `retris-core`
 //! [`BruteForceCounter`], and prints the exact report. All parsing
-//! and aggregation live in `nexora-core`.
+//! and aggregation live in `retris-core`.
 //!
 //! The report subcommand owns I/O and presentation only: it streams
 //! the four socket tables under a source root (production: `/proc`;
-//! tests: a fixture root via the `NEXORA_TEST_PROC_ROOT`
+//! tests: a fixture root via the `RETRIS_TEST_PROC_ROOT`
 //! environment variable in debug builds only — no CLI flag exposes
 //! the seam), scans the
 //! process tree for socket owners, and prints the exact report the
 //! core builds. All parsing, aggregation, and rendering live in
-//! `nexora-core` (`exposure`).
+//! `retris-core` (`exposure`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -39,19 +39,19 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use nexora_core::detection::{overlong_head_is_unparsed, MAX_LINE_BYTES};
-use nexora_core::exposure::{
+use retris_core::detection::{overlong_head_is_unparsed, MAX_LINE_BYTES};
+use retris_core::exposure::{
     build_report, build_summary, limits_error, parse_proc_net_line, render_summary, sanitise_comm,
     OwnerPair, SocketEntry, SocketProtocol, MAX_FDS_EXAMINED, MAX_PROCESSES_SCANNED,
     MAX_PROC_NET_LINE_BYTES, MAX_SOCKET_ENTRIES, MAX_SOCKET_TABLE_LINES, SUMMARY_DEFAULT_TOP,
 };
-use nexora_core::{
+use retris_core::{
     ack_message, decode_response, encode_request, parse_block_duration, parse_block_port,
     parse_block_source, validate_reason, BlockProtocol, BruteForceCounter, Error, ErrorKind,
     FirewallOp, Request, Result, DEFAULT_BLOCK_DURATION_SECS,
 };
 
-const USAGE: &str = "Usage: nexora-cli [--version|--help|detect-ssh-brute-force --log \
+const USAGE: &str = "Usage: retris-cli [--version|--help|detect-ssh-brute-force --log \
      <path>|report-host-exposure|report-host-exposure-summary [--top N]|block --socket \
      <path> --source <ipv4> --protocol <tcp|udp> --port <n> [--duration <secs>] [--reason \
      <text>]|unblock --socket <path> --source <ipv4> --protocol <tcp|udp> --port <n> \
@@ -116,7 +116,7 @@ impl From<Error> for RunFailure {
 fn run(args: &[String]) -> std::result::Result<(), RunFailure> {
     match parse(args)? {
         Command::Version => {
-            println!("nexora-cli {}", nexora_core::VERSION);
+            println!("retris-cli {}", retris_core::VERSION);
         }
         Command::Help => {
             println!("{USAGE}");
@@ -259,7 +259,7 @@ fn firewall_op(op: FirewallOp, args: &BlockArgs) -> Result<()> {
         .read_exact(&mut len_buf)
         .map_err(|_| Error::internal("cannot read response"))?;
     let total = u32::from_be_bytes(len_buf) as usize;
-    if total == 0 || total > nexora_core::MAX_REQUEST_BYTES {
+    if total == 0 || total > retris_core::MAX_REQUEST_BYTES {
         return Err(Error::internal("invalid response"));
     }
     let mut resp = vec![0u8; 4 + total];
@@ -272,7 +272,7 @@ fn firewall_op(op: FirewallOp, args: &BlockArgs) -> Result<()> {
         return Err(Error::internal("invalid response"));
     }
     println!("{}", ack_message(resp.ack));
-    if resp.ack == nexora_core::ACK_OK {
+    if resp.ack == retris_core::ACK_OK {
         Ok(())
     } else {
         Err(Error::usage(ack_message(resp.ack)))
@@ -412,7 +412,7 @@ fn decode(mut bytes: Vec<u8>) -> String {
 /// The source root the host-exposure report reads socket data
 /// from. Production: `/proc`. The test seam (spec-mandated, plan
 /// §4.6) is debug-only (Owner decision 2026-11-24, review round 1
-/// of PR #6): in debug builds, when the `NEXORA_TEST_PROC_ROOT`
+/// of PR #6): in debug builds, when the `RETRIS_TEST_PROC_ROOT`
 /// environment variable is set to a non-empty value, that directory
 /// is used instead, so integration tests can point the binary at
 /// fixture trees; in release builds the seam is compiled out and
@@ -424,7 +424,7 @@ fn decode(mut bytes: Vec<u8>) -> String {
 /// treated as unset.
 #[cfg(debug_assertions)]
 fn source_root() -> PathBuf {
-    match env::var("NEXORA_TEST_PROC_ROOT") {
+    match env::var("RETRIS_TEST_PROC_ROOT") {
         Ok(value) if !value.is_empty() => PathBuf::from(value),
         _ => PathBuf::from("/proc"),
     }

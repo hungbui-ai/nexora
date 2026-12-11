@@ -1,12 +1,12 @@
 [package]
-name = "nexorad"
+name = "retrisd"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Nexora continuous monitoring daemon"
+description = "Retris continuous monitoring daemon"
 
 [dependencies]
-nexora-core = { path = "../nexora-core" }
+retris-core = { path = "../retris-core" }
 serde_yaml = "0.9"
 serde_json = "1.0"
 ctrlc = { version = "3.4", features = ["termination"] }

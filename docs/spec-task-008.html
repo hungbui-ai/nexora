@@ -80,7 +80,7 @@ vs loopback?"</b> — không cần xem từng socket.
 
 <h2>Acceptance Criteria</h2>
 <ol>
-  <li><code>cargo run -p nexora-cli -- report-host-exposure-summary</code> (default N=10)
+  <li><code>cargo run -p retris-cli -- report-host-exposure-summary</code> (default N=10)
       exit 0, stdout = N dòng top port + header <code>host-exposure-summary: top 10</code></li>
   <li><code>--top 0</code> → exit 2 (usage error), stderr <code>error: --top must be &gt; 0</code></li>
   <li><code>--top 101</code> → exit 1, stderr
@@ -103,10 +103,10 @@ vs loopback?"</b> — không cần xem từng socket.
 
 <h2>Implementation Plan</h2>
 <ol>
-  <li><b>PR-A:</b> <code>nexora-core/src/exposure.rs</code> — thêm
+  <li><b>PR-A:</b> <code>retris-core/src/exposure.rs</code> — thêm
       <code>build_summary(entries: &amp;[SocketEntry], top: usize) -&gt; Result&lt;String&gt;</code>,
       pure function + unit tests (deterministic sort, cap check)</li>
-  <li><b>PR-B:</b> <code>nexora-cli/src/main.rs</code> — parse
+  <li><b>PR-B:</b> <code>retris-cli/src/main.rs</code> — parse
       <code>--top</code> flag, gọi <code>build_summary</code>, output; integration tests;
       <code>README.md</code> update</li>
 </ol>

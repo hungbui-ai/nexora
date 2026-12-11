@@ -1,7 +1,7 @@
 //! Continuous monitoring daemon core (TASK-009).
 //!
 //! Pure, std-only (plus serde/serde_yaml) scanning and policy evaluation.
-//! No I/O: the caller (nexorad) supplies config, runs the loop, handles signals.
+//! No I/O: the caller (retrisd) supplies config, runs the loop, handles signals.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -1128,7 +1128,7 @@ pub struct OwnerResolution {
 /// resolving which kept socket inodes are held by which processes.
 ///
 /// This is the single source of truth for owner resolution, used by both
-/// `nexora-cli` (TASK-007/008) and `nexorad` (TASK-009).
+/// `retris-cli` (TASK-007/008) and `retrisd` (TASK-009).
 ///
 /// **Prune:** `scan_connections` prunes `prev_udp_state` inodes that no
 /// longer appear in the scan, so a long-running daemon's map stays bounded
@@ -1260,7 +1260,7 @@ mod tests {
     fn daemon_config_default_interval() {
         let config = DaemonConfig {
             scan_interval_secs: 30,
-            rules_path: "/etc/nexora/rules.yaml".to_string(),
+            rules_path: "/etc/retris/rules.yaml".to_string(),
             output_path: None,
             ipc_socket_path: None,
             firewall_control_enabled: false,
@@ -1273,7 +1273,7 @@ mod tests {
     fn daemon_config_interval_too_low() {
         let config = DaemonConfig {
             scan_interval_secs: 5,
-            rules_path: "/etc/nexora/rules.yaml".to_string(),
+            rules_path: "/etc/retris/rules.yaml".to_string(),
             output_path: None,
             ipc_socket_path: None,
             firewall_control_enabled: false,
@@ -1287,7 +1287,7 @@ mod tests {
     fn daemon_config_interval_too_high() {
         let config = DaemonConfig {
             scan_interval_secs: 4000,
-            rules_path: "/etc/nexora/rules.yaml".to_string(),
+            rules_path: "/etc/retris/rules.yaml".to_string(),
             output_path: None,
             ipc_socket_path: None,
             firewall_control_enabled: false,
@@ -1558,7 +1558,7 @@ mod tests {
 
     #[test]
     fn scan_owners_empty_entries_no_pairs() {
-        let dir = std::env::temp_dir().join("nexora-task-009-empty-scan");
+        let dir = std::env::temp_dir().join("retris-task-009-empty-scan");
         let _ = std::fs::create_dir_all(&dir);
         let result = scan_owners(&dir, &[]).expect("must succeed");
         assert!(result.pairs.is_empty());
@@ -1570,7 +1570,7 @@ mod tests {
     fn scan_connections_prunes_stale_udp_inodes() {
         // Minimal fixture: header-only socket tables (no live sockets).
         let root =
-            std::env::temp_dir().join(format!("nexora-task-009-prune-{}", std::process::id()));
+            std::env::temp_dir().join(format!("retris-task-009-prune-{}", std::process::id()));
         let net = root.join("net");
         std::fs::create_dir_all(&net).expect("create net dir");
         let header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt uid  timeout inode\n";

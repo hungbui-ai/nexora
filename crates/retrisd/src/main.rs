@@ -1,11 +1,11 @@
-//! `nexorad` — Nexora daemon binary.
+//! `retrisd` — Retris daemon binary.
 //!
 //! Continuous monitoring daemon: scans /proc/net tables for listening
 //! and outbound connections, evaluates policy rules, emits JSONL events.
 //!
 //! Usage:
-//!   nexorad --config /etc/nexora/config.yaml
-//!   nexorad --config /etc/nexora/config.yaml --output /var/log/nexora/events.jsonl
+//!   retrisd --config /etc/retris/config.yaml
+//!   retrisd --config /etc/retris/config.yaml --output /var/log/retris/events.jsonl
 //!
 //! Failure reporting follows the TASK-003 contract: `main` collects
 //! the arguments and calls `run`, which parses them and loads config.
@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use nexora_core::{
+use retris_core::{
     ConnectionEntry, ConnectionTracker, DaemonConfig, Delta, Error, JsonlContext, JsonlEvent,
     PolicyEngine, PolicyMatch, Result, ScanResult, ScanSummary, MAX_SCAN_OUTPUT_BYTES,
 };
@@ -42,7 +42,7 @@ fn main() -> ExitCode {
 fn run(args: &[String]) -> Result<()> {
     let config = parse_args(args)?;
     let config = load_config(&config)?;
-    let engine = nexora_core::PolicyEngine::from_file(&config.rules_path)?;
+    let engine = retris_core::PolicyEngine::from_file(&config.rules_path)?;
 
     // Determine output destination. Append mode (never truncate) so a
     // restart preserves JSONL history; external rotation owns lifetime.
@@ -189,10 +189,10 @@ pub(crate) fn emit_audit(output: &mut Output, event: &JsonlEvent) -> Result<()> 
 }
 
 /// Source root for /proc scanning. Production: `/proc`.
-/// Debug test seam: when NEXORA_TEST_PROC_ROOT is set, use that directory.
+/// Debug test seam: when RETRIS_TEST_PROC_ROOT is set, use that directory.
 #[cfg(debug_assertions)]
 fn source_root() -> std::path::PathBuf {
-    match env::var("NEXORA_TEST_PROC_ROOT") {
+    match env::var("RETRIS_TEST_PROC_ROOT") {
         Ok(value) if !value.is_empty() => std::path::PathBuf::from(value),
         _ => std::path::PathBuf::from("/proc"),
     }
@@ -235,9 +235,9 @@ fn run_daemon_loop(
         // Scan connections. A transient /proc failure must not kill the
         // daemon: log and retry next cycle (systemd restart-loops on exit).
         // Failed scans do not touch the tracker and emit nothing.
-        let events = match nexora_core::scan_connections(&source_root(), &mut prev_udp_state) {
+        let events = match retris_core::scan_connections(&source_root(), &mut prev_udp_state) {
             Ok(scan_result) => {
-                let now = nexora_core::current_timestamp_pub();
+                let now = retris_core::current_timestamp_pub();
                 let delta = tracker.observe(&scan_result.connections, now);
                 build_scan_events(engine, &scan_result.connections, &delta, &scan_result)
             }
@@ -304,7 +304,7 @@ fn build_scan_events(
     delta: &Delta,
     scan: &ScanResult,
 ) -> Vec<JsonlEvent> {
-    let ts = nexora_core::iso8601_pub(nexora_core::current_timestamp_pub());
+    let ts = retris_core::iso8601_pub(retris_core::current_timestamp_pub());
     let mut events = Vec::new();
 
     for c in &delta.closed {
@@ -334,13 +334,13 @@ fn build_scan_events(
     let opened_idx: Vec<usize> = rules
         .iter()
         .enumerate()
-        .filter(|(_, r)| !nexora_core::is_counting_rule(r))
+        .filter(|(_, r)| !retris_core::is_counting_rule(r))
         .map(|(i, _)| i)
         .collect();
     let counting_idx: Vec<usize> = rules
         .iter()
         .enumerate()
-        .filter(|(_, r)| nexora_core::is_counting_rule(r))
+        .filter(|(_, r)| retris_core::is_counting_rule(r))
         .map(|(i, _)| i)
         .collect();
     events.extend(engine.evaluate_subset(&opened_idx, &delta.opened));
@@ -418,7 +418,7 @@ fn flush_output(output: &mut Output) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nexora_core::ErrorKind;
+    use retris_core::ErrorKind;
 
     #[test]
     fn parse_no_arguments_is_usage_error() {
@@ -431,10 +431,10 @@ mod tests {
     fn parse_config_only() {
         let args = vec![
             "--config".to_string(),
-            "/etc/nexora/config.yaml".to_string(),
+            "/etc/retris/config.yaml".to_string(),
         ];
         let result = parse_args(&args).unwrap();
-        assert_eq!(result.config_path, "/etc/nexora/config.yaml");
+        assert_eq!(result.config_path, "/etc/retris/config.yaml");
         assert!(result.output_path.is_none());
     }
 
@@ -442,12 +442,12 @@ mod tests {
     fn parse_config_and_output() {
         let args = vec![
             "--config".to_string(),
-            "/etc/nexora/config.yaml".to_string(),
+            "/etc/retris/config.yaml".to_string(),
             "--output".to_string(),
             "/var/log/events.jsonl".to_string(),
         ];
         let result = parse_args(&args).unwrap();
-        assert_eq!(result.config_path, "/etc/nexora/config.yaml");
+        assert_eq!(result.config_path, "/etc/retris/config.yaml");
         assert_eq!(
             result.output_path,
             Some("/var/log/events.jsonl".to_string())

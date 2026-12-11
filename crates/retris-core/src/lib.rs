@@ -1,4 +1,4 @@
-//! Shared core library for Nexora.
+//! Shared core library for Retris.
 //!
 //! This crate exposes the workspace version, an identifier string,
 //! the shared error/result contracts (TASK-003), the SSH
@@ -65,13 +65,13 @@ pub use monitor::{
     MAX_SCAN_OUTPUT_BYTES, MAX_TRACKED_CONNECTIONS,
 };
 
-/// The version of the Nexora workspace.
+/// The version of the Retris workspace.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Returns an identifier string containing the crate name and version,
-/// for example `"nexora-core 0.1.0"`.
+/// for example `"retris-core 0.1.0"`.
 pub fn identifier() -> String {
-    format!("nexora-core {VERSION}")
+    format!("retris-core {VERSION}")
 }
 
 #[cfg(test)]
@@ -80,7 +80,7 @@ mod tests {
 
     #[test]
     fn identifier_starts_with_name_and_version() {
-        assert!(identifier().starts_with("nexora-core 0.1.0"));
+        assert!(identifier().starts_with("retris-core 0.1.0"));
     }
 
     #[test]

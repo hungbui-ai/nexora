@@ -30,9 +30,9 @@ pub const PROD_NFT_PATH: &str = "/usr/sbin/nft";
 
 /// The dedicated table, chain, and set names. All argv is confined
 /// to these names; the default firewall policy is never touched.
-pub const NFT_TABLE: &str = "nexora";
+pub const NFT_TABLE: &str = "retris";
 /// Input chain created by the daemon (policy accept, priority -10).
-pub const NFT_CHAIN: &str = "nexora_temporary";
+pub const NFT_CHAIN: &str = "retris_temporary";
 /// Concat set of timed (source, protocol, port) elements.
 pub const NFT_SET: &str = "blocked_pairs";
 
@@ -251,7 +251,7 @@ pub fn list_set_argv() -> Vec<String> {
     ]
 }
 
-/// Lists the whole nexora table (enforcement-rule presence check
+/// Lists the whole retris table (enforcement-rule presence check
 /// and pre-existing-element report on startup).
 pub fn list_table_argv() -> Vec<String> {
     vec![
@@ -502,7 +502,7 @@ mod tests {
                 "add",
                 "element",
                 "inet",
-                "nexora",
+                "retris",
                 "blocked_pairs",
                 "{ 203.0.113.7 . 6 . 22 timeout 3600s }"
             ]
@@ -513,7 +513,7 @@ mod tests {
                 "delete",
                 "element",
                 "inet",
-                "nexora",
+                "retris",
                 "blocked_pairs",
                 "{ 203.0.113.7 . 6 . 22 }"
             ]
@@ -523,7 +523,7 @@ mod tests {
             add_element_argv(&u)[5],
             "{ 203.0.113.7 . 17 . 53 timeout 60s }"
         );
-        // every argv across the surface stays inside table inet nexora
+        // every argv across the surface stays inside table inet retris
         for argv in [
             ensure_table_argv(),
             ensure_chain_argv(),
@@ -534,7 +534,7 @@ mod tests {
             list_table_argv(),
         ] {
             let joined = argv.join(" ");
-            assert!(joined.contains("nexora"), "argv not confined: {joined}");
+            assert!(joined.contains("retris"), "argv not confined: {joined}");
             assert!(
                 !joined.contains("policy drop"),
                 "argv must never change default policy: {joined}"
@@ -558,9 +558,9 @@ mod tests {
         );
     }
 
-    const LIST_ONE: &str = "table inet nexora {\n\tset blocked_pairs {\n\t\ttype ipv4_addr . inet_proto . inet_service\n\t\tflags timeout\n\t\telements = { 203.0.113.7 . tcp . 22 timeout 1h expires 59m59s997ms }\n\t}\n}\n";
-    const LIST_TWO: &str = "table inet nexora {\n\tset blocked_pairs {\n\t\ttype ipv4_addr . inet_proto . inet_service\n\t\tflags timeout\n\t\telements = { 203.0.113.7 . tcp . 22 timeout 1h expires 59m59s997ms, 198.51.100.3 . udp . 53 timeout 10m }\n\t}\n}\n";
-    const LIST_EMPTY: &str = "table inet nexora {\n\tset blocked_pairs {\n\t\ttype ipv4_addr . inet_proto . inet_service\n\t\tflags timeout\n\t}\n}\n";
+    const LIST_ONE: &str = "table inet retris {\n\tset blocked_pairs {\n\t\ttype ipv4_addr . inet_proto . inet_service\n\t\tflags timeout\n\t\telements = { 203.0.113.7 . tcp . 22 timeout 1h expires 59m59s997ms }\n\t}\n}\n";
+    const LIST_TWO: &str = "table inet retris {\n\tset blocked_pairs {\n\t\ttype ipv4_addr . inet_proto . inet_service\n\t\tflags timeout\n\t\telements = { 203.0.113.7 . tcp . 22 timeout 1h expires 59m59s997ms, 198.51.100.3 . udp . 53 timeout 10m }\n\t}\n}\n";
+    const LIST_EMPTY: &str = "table inet retris {\n\tset blocked_pairs {\n\t\ttype ipv4_addr . inet_proto . inet_service\n\t\tflags timeout\n\t}\n}\n";
 
     #[test]
     fn parse_listed_elements_round_trip() {
@@ -608,7 +608,7 @@ mod tests {
 
     #[test]
     fn table_has_enforcement_rule_detection() {
-        let with = "chain nexora_temporary {\n\t\tip saddr . ip protocol . th dport @blocked_pairs drop\n\t}\n";
+        let with = "chain retris_temporary {\n\t\tip saddr . ip protocol . th dport @blocked_pairs drop\n\t}\n";
         assert!(table_has_enforcement_rule(with));
         assert!(!table_has_enforcement_rule("chain other {\n\t}\n"));
     }

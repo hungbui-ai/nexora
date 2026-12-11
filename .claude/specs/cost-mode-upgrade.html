@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Spec: Nâng cấp /cost-mode</title>
+  <style>
+    :root { color-scheme: light dark; font: 16px/1.6 system-ui, sans-serif; }
+    body { max-width: 860px; margin: 40px auto; padding: 0 22px; }
+    h1, h2 { line-height: 1.25; }
+    main { border: 1px solid #8886; border-radius: 12px; padding: 28px; }
+    li { margin: .45rem 0; }
+    code { background: #8882; padding: .1rem .35rem; border-radius: 4px; }
+    .meta { color: #888; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Đặc tả: Nâng cấp skill <code>/cost-mode</code></h1>
+  <p class="meta">Phạm vi trước khi triển khai · 06-12-2026</p>
+  <h2>Vấn đề</h2>
+  <p>Skill hiện có mức trả lời <code>strict</code> nhưng chưa quy định giới hạn an toàn để độ ngắn không làm mất thông tin, đồng thời nêu phụ thuộc AST vào claude-mem dù plugin đã bị tắt. Quy tắc YAGNI/ưu tiên đơn giản cần được đẩy lên thành mặc định mạnh hơn. Chưa có quy trình yêu cầu mô tả vấn đề bằng spec HTML trước khi bắt đầu thay đổi, và chưa có quy tắc gọi Superpower nhất quán.</p>
+  <h2>Mục tiêu</h2>
+  <ul>
+    <li>Nâng Caveman lên mức tối đa: đầu ra ngắn nhất đủ chính xác, nêu kết quả và xác minh, nhưng không bỏ cảnh báo, giả định, trade-off hoặc ngữ cảnh cần thiết.</li>
+    <li>Nâng Ponytail lên mức tối đa: bỏ việc không cần làm trước, tái sử dụng giải pháp hiện có, chọn diff nhỏ nhất và tránh phụ thuộc/abstraction mới nếu chưa thiết yếu.</li>
+    <li>Thêm Graphify như công cụ tùy chọn khi repo lớn/lạ, cần quan hệ xuyên tài liệu, hoặc nhiều truy vấn; tránh tạo graph cho tra cứu đơn giản. Dùng graph hiện có trước khi dựng lại.</li>
+    <li>Với thay đổi nhiều bước hoặc yêu cầu mơ hồ về vấn đề: tạo spec HTML trong repo trước khi triển khai; tác vụ nhỏ, rõ ràng được miễn để tránh thủ tục thừa.</li>
+    <li>Luôn kích hoạt skill Superpower trong mỗi lần gọi /cost-mode; áp dụng quy trình xác minh phù hợp, không ép TDD cho thay đổi không có logic mới.</li>
+    <li>Sửa chỉ file nguồn <code>SKILL.md</code> của cost-mode; giữ nguyên README, graphify và superpower.</li>
+  </ul>
+  <h2>Không nằm trong phạm vi</h2>
+  <ul>
+    <li>Không tự động chạy Graphify cho mọi tác vụ.</li>
+    <li>Không yêu cầu spec HTML cho câu hỏi, tra cứu hoặc sửa đổi một dòng đơn giản, đã xác định rõ.</li>
+    <li>Không bật lại claude-mem; tìm kiếm AST phải có phương án thay thế nếu công cụ đó không khả dụng.</li>
+    <li>Không tự ý tạo hoặc sửa các hook/cấu hình Claude Code khác.</li>
+  </ul>
+  <h2>Tiêu chí nghiệm thu</h2>
+  <ol>
+    <li>Phần Caveman nêu quy tắc ngắn gọn tối đa và các thông tin không được lược bỏ.</li>
+    <li>Phần Ponytail thể hiện quy trình ưu tiên bỏ qua/reuse/simple/minimal-diff, không cổ vũ xóa code ngoài phạm vi.</li>
+    <li>Có điều kiện rõ ràng để dùng hoặc không dùng Graphify.</li>
+    <li>Có điều kiện rõ ràng khi phải viết spec HTML trước khi sửa và lưu ý không lộ bí mật trong artifact.</li>
+    <li>Skill yêu cầu gọi Superpower khi được kích hoạt và yêu cầu kiểm chứng thích hợp.</li>
+    <li>Thay đổi tối thiểu; kiểm tra cấu trúc/định dạng nội dung sau chỉnh sửa thành công.</li>
+  </ol>
+</main>
+</body>
+</html>
